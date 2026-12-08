@@ -14,10 +14,12 @@ PluginHostDialog::PluginHostDialog(const QString &publicId,
                                    const QString &title,
                                    int width,
                                    int height,
+                                   const PluginPermissions &perms,
                                    QWidget *parent)
     : QDialog(parent)
     , m_publicId(publicId)
     , m_winId(winId)
+    , m_perms(perms)
 {
     setWindowTitle(QStringLiteral("[%1] %2").arg(publicId, title));
     resize(width, height);
@@ -89,6 +91,25 @@ void PluginHostDialog::addButton(const QString &label, const QString &actionName
     m_contentLayout->addWidget(btn);
 }
 
+PluginHostDialog::~PluginHostDialog() = default;
+
+void PluginHostDialog::addWebView(const QString &html, int height) {
+    auto *wv = new PluginWebView(m_publicId, m_perms, this);
+    if (height > 0) {
+        wv->setMinimumHeight(height);
+        wv->resize(wv->width(), height);
+    }
+    wv->setSanitizedHtml(html);
+    m_webViews.append(wv);
+    m_contentLayout->addWidget(wv);
+}
+
+void PluginHostDialog::setWebViewHtml(const QString &html) {
+    if (!m_webViews.isEmpty() && m_webViews.last()) {
+        m_webViews.last()->setSanitizedHtml(html);
+    }
+}
+
 void PluginHostDialog::clearWidgets() {
     QLayoutItem *child = nullptr;
     while ((child = m_contentLayout->takeAt(0)) != nullptr) {
@@ -98,6 +119,7 @@ void PluginHostDialog::clearWidgets() {
         delete child;
     }
     m_inputs.clear();
+    m_webViews.clear();
 }
 
 void PluginHostDialog::closeEvent(QCloseEvent *event) {

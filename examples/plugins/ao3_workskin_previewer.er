@@ -1,0 +1,79 @@
+# ID: author.workskin-previewer
+# Name: AO3 Work Skin Live Previewer
+# Version: 1.0
+# Description: Previews dialogue and text in styled AO3 Work Skin containers (SMS chat bubbles, parchment letters, and system prompts) in an isolated script-free webview.
+
+@on_toolbar_click("Skin Previewer")
+def open_previewer():
+    sel = editor.get_selection().strip()
+    if len(sel) == 0:
+        sel = "Hello! Is this the new isolated webview? Let me know if you can see this message."
+
+    win = ui.create_window("AO3 Work Skin Previewer", 560, 520)
+    win.add_label("Preview chapter excerpts inside sandboxed AO3 CSS skins (JavaScript disabled):")
+    win.add_input("Enter dialogue / text to style...", sel)
+
+    # Generate initial chat-bubble preview
+    initial_html = make_bubble_skin(sel)
+    win.add_webview(initial_html, 280)
+
+    win.add_button("SMS Bubble Skin", "skin_bubble")
+    win.add_button("Parchment Letter Skin", "skin_letter")
+    win.add_button("System Prompt Skin", "skin_system")
+    win.add_button("Insert Formatted HTML", "insert_html")
+    win.add_button("Close", "close_window")
+    win.show()
+
+def make_bubble_skin(content):
+    h = "<div style='font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; background: #0f111a; padding: 18px; border-radius: 10px; color: #f0f0f0;'>"
+    h = h + "<div style='font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #8892b0; margin-bottom: 12px; font-weight: 600;'>📱 Smartphone Chat Skin</div>"
+    h = h + "<div style='display: flex; flex-direction: column; gap: 10px;'>"
+    h = h + "<div style='align-self: flex-start; max-width: 80%; background: #232738; padding: 10px 14px; border-radius: 14px 14px 14px 2px; font-size: 13px; line-height: 1.4; border: 1px solid #333a52;'>" + content + "</div>"
+    h = h + "<div style='align-self: flex-end; max-width: 80%; background: #4f46e5; color: white; padding: 10px 14px; border-radius: 14px 14px 2px 14px; font-size: 13px; line-height: 1.4;'>Received loud and clear! Scripts are completely blocked.</div>"
+    h = h + "</div>"
+    h = h + "</div>"
+    return h
+
+def make_letter_skin(content):
+    h = "<div style='font-family: Georgia, serif; background: #fbf7ee; padding: 24px; border-radius: 6px; color: #2d241e; border: 1px solid #d9ceb2; box-shadow: 0 4px 12px rgba(0,0,0,0.06);'>"
+    h = h + "<div style='font-style: italic; font-size: 12px; color: #8c7864; border-bottom: 1px solid #e3d9c3; padding-bottom: 6px; margin-bottom: 14px;'>✉ Epistolary Letter</div>"
+    h = h + "<p style='font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;'>" + content + "</p>"
+    h = h + "<div style='margin-top: 18px; text-align: right; font-style: italic; color: #5a4b3d;'>— With warmest regards</div>"
+    h = h + "</div>"
+    return h
+
+def make_system_skin(content):
+    h = "<div style='font-family: monospace; background: #080c10; padding: 18px; border-radius: 6px; color: #00ff88; border: 1px solid #00ff88; box-shadow: 0 0 10px rgba(0,255,136,0.15);'>"
+    h = h + "<div style='font-size: 11px; letter-spacing: 2px; color: #00bb66; margin-bottom: 10px;'>[ SYSTEM BROADCAST / RPG PROMPT ]</div>"
+    h = h + "<div style='font-size: 13px; line-height: 1.5; color: #d0ffe8;'>" + content + "</div>"
+    h = h + "</div>"
+    return h
+
+@on_button_click("skin_bubble")
+def on_skin_bubble(inputs, wid):
+    text = inputs.get("text", "")
+    html = make_bubble_skin(text)
+    ui.set_webview_html(wid, html)
+    status.notify("Previewing chat bubble skin")
+
+@on_button_click("skin_letter")
+def on_skin_letter(inputs, wid):
+    text = inputs.get("text", "")
+    html = make_letter_skin(text)
+    ui.set_webview_html(wid, html)
+    status.notify("Previewing parchment letter skin")
+
+@on_button_click("skin_system")
+def on_skin_system(inputs, wid):
+    text = inputs.get("text", "")
+    html = make_system_skin(text)
+    ui.set_webview_html(wid, html)
+    status.notify("Previewing system prompt skin")
+
+@on_button_click("insert_html")
+def on_insert_html(inputs, wid):
+    text = inputs.get("text", "")
+    html = make_bubble_skin(text)
+    editor.replace_selection(html)
+    status.notify("Inserted skin HTML into editor selection")
+    ui.close_window(wid)

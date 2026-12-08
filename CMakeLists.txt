@@ -159,6 +159,7 @@ set(SOURCES
     src/plugins/PluginLogger.cpp
     src/plugins/PluginScanner.cpp
     src/ui/PluginHostDialog.cpp
+    src/ui/PluginWebView.cpp
     src/ui/PluginManagerDialog.cpp
     src/diagnostics/ProjectDiagnosticsRunner.cpp
     src/diagnostics/MainThreadWatchdog.cpp
@@ -237,6 +238,7 @@ set(HEADERS
     src/plugins/PluginLogger.h
     src/plugins/PluginPermissions.h
     src/ui/PluginHostDialog.h
+    src/ui/PluginWebView.h
     src/ui/PluginManagerDialog.h
 )
 
@@ -424,6 +426,8 @@ add_executable(test_settings_dialog
     src/plugins/PluginScanner.cpp
     src/ui/PluginHostDialog.cpp
     src/ui/PluginHostDialog.h
+    src/ui/PluginWebView.cpp
+    src/ui/PluginWebView.h
     src/ui/PluginManagerDialog.cpp
     src/ui/PluginManagerDialog.h
 )
@@ -443,7 +447,7 @@ target_compile_definitions(test_settings_dialog PRIVATE
     ENSEMBLE_LOCALVERSION="${ENSEMBLE_LOCALVERSION}"
     ENSEMBLE_GIT_DIRTY="${ENSEMBLE_GIT_DIRTY}"
 )
-target_link_libraries(test_settings_dialog PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::WebSockets)
+target_link_libraries(test_settings_dialog PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::WebSockets Qt6::WebEngineWidgets)
 if(WIN32)
     target_link_libraries(test_settings_dialog PRIVATE ws2_32)
 endif()
@@ -562,6 +566,8 @@ add_executable(test_plugin_engine
     src/plugins/PluginScanner.cpp
     src/ui/PluginHostDialog.cpp
     src/ui/PluginHostDialog.h
+    src/ui/PluginWebView.cpp
+    src/ui/PluginWebView.h
     src/utils/AppPaths.cpp
 )
 target_include_directories(test_plugin_engine PRIVATE src)
@@ -580,7 +586,7 @@ target_compile_definitions(test_plugin_engine PRIVATE
     ENSEMBLE_LOCALVERSION="${ENSEMBLE_LOCALVERSION}"
     ENSEMBLE_GIT_DIRTY="${ENSEMBLE_GIT_DIRTY}"
 )
-target_link_libraries(test_plugin_engine PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+target_link_libraries(test_plugin_engine PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::WebEngineWidgets)
 if(WIN32)
     target_link_libraries(test_plugin_engine PRIVATE ws2_32)
 endif()

@@ -163,6 +163,9 @@ public slots:
     void triggerToolbarAction(const QString &actionName);
     void routeMessage(const QString &senderId, const QString &targetId, const QString &payload);
     void onWorkerPluginFaulted(const QString &publicId, const QString &errorMessage, int line);
+    void recordNetworkActivity(const QString &publicId, qint64 reqDelta, qint64 bytesSent, qint64 bytesRecv, const QString &url, const QString &status) {
+        onWorkerNetworkActivity(publicId, reqDelta, bytesSent, bytesRecv, url, status);
+    }
 
 signals:
     void pluginListChanged();

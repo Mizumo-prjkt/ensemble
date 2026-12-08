@@ -886,7 +886,8 @@ void PluginManager::onUiCreateWindow(const QString &publicId, const QString &win
         onUiCloseWindow(winId);
     }
 
-    auto *dialog = new PluginHostDialog(publicId, winId, title, w, h);
+    PluginPermissions perms = m_plugins.contains(publicId) ? m_plugins[publicId].permissions : PluginPermissions();
+    auto *dialog = new PluginHostDialog(publicId, winId, title, w, h, perms);
     connect(dialog, &PluginHostDialog::actionTriggered, this, &PluginManager::onWindowActionTriggered);
     connect(dialog, &PluginHostDialog::dialogClosed, this, [this](const QString &closedWinId) {
         m_openWindows.remove(closedWinId);
@@ -910,6 +911,11 @@ void PluginManager::onUiAddWidget(const QString &winId, const QString &type, con
     } else if (type == QStringLiteral("button")) {
         dialog->addButton(props.value(QStringLiteral("label")).toString(),
                           props.value(QStringLiteral("action")).toString());
+    } else if (type == QStringLiteral("webview")) {
+        dialog->addWebView(props.value(QStringLiteral("html")).toString(),
+                           props.value(QStringLiteral("height"), 250).toInt());
+    } else if (type == QStringLiteral("set_html") || type == QStringLiteral("set_webview_html")) {
+        dialog->setWebViewHtml(props.value(QStringLiteral("html")).toString());
     }
 }
 

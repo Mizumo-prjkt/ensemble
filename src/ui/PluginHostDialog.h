@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PluginWebView.h"
 #include <QDialog>
 #include <QList>
 #include <QString>
@@ -19,8 +20,9 @@ public:
                               const QString &title,
                               int width = 450,
                               int height = 320,
+                              const PluginPermissions &perms = PluginPermissions(),
                               QWidget *parent = nullptr);
-    ~PluginHostDialog() override = default;
+    ~PluginHostDialog() override;
 
     const QString &publicId() const noexcept { return m_publicId; }
     const QString &winId() const noexcept { return m_winId; }
@@ -29,7 +31,11 @@ public:
     void addText(const QString &content, bool readOnly = true);
     void addInput(const QString &placeholder, const QString &defaultText = QString());
     void addButton(const QString &label, const QString &actionName);
+    void addWebView(const QString &html = QString(), int height = 250);
+    void setWebViewHtml(const QString &html);
     void clearWidgets();
+
+    QList<PluginWebView *> webViews() const { return m_webViews; }
 
 signals:
     void actionTriggered(const QString &publicId,
@@ -48,8 +54,10 @@ protected:
 private:
     QString m_publicId;
     QString m_winId;
+    PluginPermissions m_perms;
     QVBoxLayout *m_contentLayout = nullptr;
     QList<QLineEdit *> m_inputs;
+    QList<PluginWebView *> m_webViews;
     bool m_closing = false;
 };
 

@@ -1,5 +1,6 @@
 #include "PluginSandbox.h"
 #include "PluginLogger.h"
+#include "ui/PluginWebView.h"
 #include "utils/AppPaths.h"
 #include <QDir>
 #include <QEventLoop>
@@ -761,6 +762,38 @@ ScriptValue PluginSandbox::createUiNamespace(ResourceGuard &guard) {
             return ScriptValue();
         }, "win.add_button");
 
+        // win.add_webview(html: String = "", height: Number = 250)
+        auto addWebViewFn = ScriptValue([this, winId](const std::vector<ScriptValue> &args, ResourceGuard &g, int line, int col) -> ScriptValue {
+            QString html = args.empty() ? QString() : QString::fromStdString(args.at(0).toString());
+            int height = (args.size() > 1 && args.at(1).isNumber()) ? static_cast<int>(args.at(1).asNumber()) : 250;
+            QString cleanHtml = PluginWebEngineSanitizer::sanitize(html);
+            g.alloc(cleanHtml.toUtf8().size(), line, col);
+            QVariantMap props;
+            props[QStringLiteral("html")] = cleanHtml;
+            props[QStringLiteral("height")] = height;
+            if (m_uiCallbacks.addWidget) {
+                m_uiCallbacks.addWidget(winId, QStringLiteral("webview"), props);
+            }
+            return ScriptValue();
+        }, "win.add_webview");
+        (*winDict)["add_webview"] = addWebViewFn;
+        (*winDict)["add_web_view"] = addWebViewFn;
+
+        // win.set_webview_html(html: String)
+        auto setHtmlFn = ScriptValue([this, winId](const std::vector<ScriptValue> &args, ResourceGuard &g, int line, int col) -> ScriptValue {
+            QString html = args.empty() ? QString() : QString::fromStdString(args.at(0).toString());
+            QString cleanHtml = PluginWebEngineSanitizer::sanitize(html);
+            g.alloc(cleanHtml.toUtf8().size(), line, col);
+            QVariantMap props;
+            props[QStringLiteral("html")] = cleanHtml;
+            if (m_uiCallbacks.addWidget) {
+                m_uiCallbacks.addWidget(winId, QStringLiteral("set_html"), props);
+            }
+            return ScriptValue();
+        }, "win.set_webview_html");
+        (*winDict)["set_webview_html"] = setHtmlFn;
+        (*winDict)["set_html"] = setHtmlFn;
+
         // win.show()
         auto showFn = ScriptValue([this, winId](const std::vector<ScriptValue> &, ResourceGuard &, int, int) -> ScriptValue {
             if (m_uiCallbacks.showWindow) {
@@ -935,6 +968,77 @@ ScriptValue PluginSandbox::createUiNamespace(ResourceGuard &guard) {
         }
         return ScriptValue();
     }, "ui.add_button");
+
+    // ui.create_webview(title: String, html: String = "", width: Number = 600, height: Number = 400)
+    auto createWebViewFn = ScriptValue([this, createWindowFn](const std::vector<ScriptValue> &args, ResourceGuard &g, int l, int c) -> ScriptValue {
+        QString title = args.empty() ? QStringLiteral("Plugin WebView") : QString::fromStdString(args.at(0).toString());
+        QString html = (args.size() > 1) ? QString::fromStdString(args.at(1).toString()) : QString();
+        int width = 600;
+        int height = 400;
+        if (args.size() > 2 && args.at(2).isNumber()) width = static_cast<int>(args.at(2).asNumber());
+        if (args.size() > 3 && args.at(3).isNumber()) height = static_cast<int>(args.at(3).asNumber());
+
+        auto winVal = createWindowFn.asNativeFunc()({ScriptValue(title.toStdString()), ScriptValue(width), ScriptValue(height)}, g, l, c);
+        if (winVal.isDict()) {
+            auto d = winVal.asDict();
+            if (d->find("add_webview") != d->end()) {
+                (*d)["add_webview"].asNativeFunc()({ScriptValue(html.toStdString()), ScriptValue(height - 40)}, g, l, c);
+            }
+        }
+        return winVal;
+    }, "ui.create_webview");
+    (*dict)["create_webview"] = createWebViewFn;
+    (*dict)["create_web_view"] = createWebViewFn;
+
+    // ui.add_webview([win_or_id], html: String, height: Number = 250)
+    auto uiAddWebViewFn = ScriptValue([this, resolveWinId](const std::vector<ScriptValue> &args, ResourceGuard &g, int l, int c) -> ScriptValue {
+        QString winId = m_lastCreatedWindowId;
+        QString html;
+        int height = 250;
+        if (args.size() >= 2 && (args.at(0).isDict() || (args.at(0).isString() && args.size() > 2))) {
+            winId = resolveWinId({args.at(0)});
+            html = QString::fromStdString(args.at(1).toString());
+            if (args.size() > 2 && args.at(2).isNumber()) height = static_cast<int>(args.at(2).asNumber());
+        } else {
+            if (!args.empty()) html = QString::fromStdString(args.at(0).toString());
+            if (args.size() > 1 && args.at(1).isNumber()) height = static_cast<int>(args.at(1).asNumber());
+        }
+        if (winId.isEmpty()) throw ScriptTrap("RuntimeError: No active window created for ui.add_webview()", l, c);
+        QString cleanHtml = PluginWebEngineSanitizer::sanitize(html);
+        g.alloc(cleanHtml.toUtf8().size(), l, c);
+        QVariantMap props;
+        props[QStringLiteral("html")] = cleanHtml;
+        props[QStringLiteral("height")] = height;
+        if (m_uiCallbacks.addWidget) {
+            m_uiCallbacks.addWidget(winId, QStringLiteral("webview"), props);
+        }
+        return ScriptValue();
+    }, "ui.add_webview");
+    (*dict)["add_webview"] = uiAddWebViewFn;
+    (*dict)["add_web_view"] = uiAddWebViewFn;
+
+    // ui.set_webview_html([win_or_id], html: String)
+    auto uiSetHtmlFn = ScriptValue([this, resolveWinId](const std::vector<ScriptValue> &args, ResourceGuard &g, int l, int c) -> ScriptValue {
+        QString winId = m_lastCreatedWindowId;
+        QString html;
+        if (args.size() >= 2) {
+            winId = resolveWinId({args.at(0)});
+            html = QString::fromStdString(args.at(1).toString());
+        } else if (!args.empty()) {
+            html = QString::fromStdString(args.at(0).toString());
+        }
+        if (winId.isEmpty()) throw ScriptTrap("RuntimeError: No active window created for ui.set_webview_html()", l, c);
+        QString cleanHtml = PluginWebEngineSanitizer::sanitize(html);
+        g.alloc(cleanHtml.toUtf8().size(), l, c);
+        QVariantMap props;
+        props[QStringLiteral("html")] = cleanHtml;
+        if (m_uiCallbacks.addWidget) {
+            m_uiCallbacks.addWidget(winId, QStringLiteral("set_html"), props);
+        }
+        return ScriptValue();
+    }, "ui.set_webview_html");
+    (*dict)["set_webview_html"] = uiSetHtmlFn;
+    (*dict)["set_html"] = uiSetHtmlFn;
 
     guard.alloc(sizeof(ScriptDict) + 128, -1, -1);
     return ScriptValue(dict);

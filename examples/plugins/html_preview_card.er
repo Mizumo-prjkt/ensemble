@@ -1,0 +1,24 @@
+# ID: author.chapter-infocard
+# Name: Chapter HTML Info Card
+# Version: 1.0
+# Description: Displays an isolated styled HTML infocard of chapter stats using a sandboxed webview.
+
+@on_toolbar_click("HTML Info Card")
+def show_info_card():
+    title = editor.get_chapter_title()
+    words = editor.get_word_count()
+    total_chapters = editor.get_chapter_count()
+
+    html = "<div style='font-family: sans-serif; padding: 16px; background: #1e1e2e; color: #cdd6f4; border-radius: 8px;'>"
+    html = html + "<h2 style='margin-top: 0; color: #89b4fa;'>📖 " + title + "</h2>"
+    html = html + "<table style='width: 100%; border-collapse: collapse; margin-top: 12px;'>"
+    html = html + "<tr style='border-bottom: 1px solid #313244;'><td style='padding: 8px 0; color: #a6adc8;'>Word Count</td><td style='text-align: right; font-weight: bold; color: #a6e3a1;'>" + str(words) + "</td></tr>"
+    html = html + "<tr style='border-bottom: 1px solid #313244;'><td style='padding: 8px 0; color: #a6adc8;'>Total Chapters</td><td style='text-align: right; font-weight: bold; color: #f9e2af;'>" + str(total_chapters) + "</td></tr>"
+    html = html + "</table>"
+    html = html + "<p style='font-size: 11px; color: #6c7086; margin-top: 14px;'>Rendered in an isolated webview memory pool (JavaScript disabled).</p>"
+    html = html + "</div>"
+
+    win = ui.create_window("Chapter Summary Card", 480, 420)
+    win.add_webview(html, 300)
+    win.add_button("Close", "close_window")
+    win.show()
