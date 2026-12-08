@@ -708,7 +708,7 @@ impl PluginManager {
                 for fn_node in funcs {
                     inst.guard.reset();
                     let mut args = Vec::new();
-                    if fn_node.parameters.len() >= 1 {
+                    if !fn_node.parameters.is_empty() {
                         args.push(ScriptValue::from_string(source_plugin_id.to_string()));
                     }
                     if fn_node.parameters.len() >= 2 {

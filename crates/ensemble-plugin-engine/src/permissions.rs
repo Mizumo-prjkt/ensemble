@@ -461,11 +461,9 @@ impl PluginScanner {
                     && d != "http.get"
                     && d != "http.post"
                     && !d.ends_with(".er")
-                {
-                    if !report.detected_domains.contains(&d) {
+                    && !report.detected_domains.contains(&d) {
                         report.detected_domains.push(d);
                     }
-                }
             }
         }
 

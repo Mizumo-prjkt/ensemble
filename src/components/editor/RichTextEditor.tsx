@@ -1,0 +1,601 @@
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import {
+  useEditor,
+  EditorContent,
+  Mark,
+  Node,
+  mergeAttributes,
+  type Editor,
+} from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import Underline from "@tiptap/extension-underline";
+import Link from "@tiptap/extension-link";
+import Image from "@tiptap/extension-image";
+import Placeholder from "@tiptap/extension-placeholder";
+import CharacterCount from "@tiptap/extension-character-count";
+
+const WorkSkinSpan = Mark.create({
+  name: "workSkinSpan",
+  inclusive: false,
+
+  addAttributes() {
+    return {
+      class: {
+        default: null,
+        parseHTML: (element) => element.getAttribute("class"),
+        renderHTML: (attributes) =>
+          attributes.class ? { class: attributes.class } : {},
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: "span[class]" }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ["span", mergeAttributes(HTMLAttributes), 0];
+  },
+});
+
+const WorkSkinDiv = Node.create({
+  name: "workSkinDiv",
+  group: "block",
+  content: "block+",
+  defining: true,
+
+  addAttributes() {
+    return {
+      class: {
+        default: null,
+        parseHTML: (element) => element.getAttribute("class"),
+        renderHTML: (attributes) =>
+          attributes.class ? { class: attributes.class } : {},
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: "div[class]" }, { tag: "div" }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ["div", mergeAttributes(HTMLAttributes), 0];
+  },
+});
+
+export interface SearchResultSummary {
+  count: number;
+  currentIndex: number;
+}
+
+export interface RichTextEditorHandle {
+  getEditor: () => Editor | null;
+  applyWorkSkinClass: (className: string, mode: "span" | "div") => void;
+  removeWorkSkinClass: (kind?: "span" | "div" | "both") => void;
+  getActiveWorkSkinInfo: () => { spanClass: string | null; divClass: string | null };
+  insertImageHtml: (html: string) => void;
+  insertSceneBreak: () => void;
+  insertLink: (url: string, label?: string) => void;
+  findMatches: (query: string, matchCase: boolean) => SearchResultSummary;
+  findNext: (query: string, matchCase: boolean) => SearchResultSummary;
+  findPrev: (query: string, matchCase: boolean) => SearchResultSummary;
+  replaceCurrent: (
+    query: string,
+    replacement: string,
+    matchCase: boolean,
+  ) => SearchResultSummary;
+  replaceAll: (
+    query: string,
+    replacement: string,
+    matchCase: boolean,
+  ) => number;
+  focus: () => void;
+  getScrollTop: () => number;
+  setScrollTop: (top: number) => void;
+}
+
+export interface RichTextEditorProps {
+  chapterId: string;
+  html: string;
+  proseFont?: string;
+  proseFontSize?: number;
+  active?: boolean;
+  onChange: (html: string) => void;
+  onCursorChange?: (line: number, col: number) => void;
+  onEditorReady?: (editor: Editor | null) => void;
+  onTransaction?: () => void;
+  onContextMenu?: (event: ReactMouseEvent<HTMLDivElement>) => void;
+}
+
+interface TextMatchRange {
+  from: number;
+  to: number;
+}
+
+function collectTextMatches(
+  editor: Editor,
+  query: string,
+  matchCase: boolean,
+): TextMatchRange[] {
+  if (!query) return [];
+  const needle = matchCase ? query : query.toLowerCase();
+  const matches: TextMatchRange[] = [];
+
+  editor.state.doc.descendants((node, pos) => {
+    if (!node.isText || !node.text) return;
+    const haystack = matchCase ? node.text : node.text.toLowerCase();
+    let offset = 0;
+    while (offset <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, offset);
+      if (idx === -1) break;
+      matches.push({ from: pos + idx, to: pos + idx + needle.length });
+      offset = idx + Math.max(1, needle.length);
+    }
+  });
+
+  return matches;
+}
+
+function computeLineCol(editor: Editor): { line: number; col: number } {
+  const { doc, selection } = editor.state;
+  const pos = selection.from;
+  let line = 0;
+  let foundLine = 1;
+  let foundCol = 1;
+
+  doc.descendants((node, nodePos) => {
+    if (node.isTextblock) {
+      line += 1;
+      const nodeEnd = nodePos + node.nodeSize;
+      if (pos >= nodePos && pos <= nodeEnd) {
+        foundLine = line;
+        foundCol = Math.max(1, pos - nodePos);
+        return false;
+      }
+    }
+    return true;
+  });
+
+  return { line: foundLine, col: foundCol };
+}
+
+function resolveProseFontStack(proseFont?: string): string {
+  switch (proseFont) {
+    case "Georgia":
+      return 'Georgia, "Times New Roman", serif';
+    case "Plus Jakarta Sans":
+      return "var(--font-ui)";
+    case "IBM Plex Mono":
+      return "var(--font-mono)";
+    case "Literata":
+    default:
+      return "var(--font-prose)";
+  }
+}
+
+export const RichTextEditor = forwardRef<
+  RichTextEditorHandle,
+  RichTextEditorProps
+>(function RichTextEditor(
+  {
+    chapterId,
+    html,
+    proseFont,
+    proseFontSize = 16,
+    active = true,
+    onChange,
+    onCursorChange,
+    onEditorReady,
+    onTransaction,
+    onContextMenu,
+  },
+  ref,
+) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const lastChapterIdRef = useRef<string>(chapterId);
+  const lastEmittedHtmlRef = useRef<string>(html);
+  const onChangeRef = useRef(onChange);
+  const onCursorChangeRef = useRef(onCursorChange);
+  const onTransactionRef = useRef(onTransaction);
+  const searchCursorIndexRef = useRef<number>(-1);
+
+  onChangeRef.current = onChange;
+  onCursorChangeRef.current = onCursorChange;
+  onTransactionRef.current = onTransaction;
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
+      }),
+      Underline,
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        linkOnPaste: true,
+        HTMLAttributes: {
+          rel: "nofollow noreferrer",
+        },
+      }),
+      Image.configure({
+        inline: true,
+        allowBase64: false,
+      }),
+      Placeholder.configure({
+        placeholder: "Begin drafting your chapter...",
+      }),
+      CharacterCount,
+      WorkSkinSpan,
+      WorkSkinDiv,
+    ],
+    content: html || "<p></p>",
+    editorProps: {
+      attributes: {
+        class: "rich-manuscript-prose",
+        role: "textbox",
+        "aria-multiline": "true",
+        "aria-label": "Rich text chapter editor",
+      },
+    },
+    onUpdate({ editor: instance }) {
+      const nextHtml = instance.getHTML();
+      lastEmittedHtmlRef.current = nextHtml;
+      onChangeRef.current(nextHtml);
+      const { line, col } = computeLineCol(instance);
+      onCursorChangeRef.current?.(line, col);
+    },
+    onSelectionUpdate({ editor: instance }) {
+      const { line, col } = computeLineCol(instance);
+      onCursorChangeRef.current?.(line, col);
+      onTransactionRef.current?.();
+    },
+    onTransaction() {
+      onTransactionRef.current?.();
+    },
+  });
+
+  useEffect(() => {
+    onEditorReady?.(editor);
+    return () => {
+      onEditorReady?.(null);
+    };
+  }, [editor, onEditorReady]);
+
+  useEffect(() => {
+    if (!editor) return;
+
+    if (chapterId !== lastChapterIdRef.current) {
+      lastChapterIdRef.current = chapterId;
+      lastEmittedHtmlRef.current = html;
+      searchCursorIndexRef.current = -1;
+      editor.commands.setContent(html || "<p></p>", false);
+      savedScrollTopRef.current = 0;
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+      }
+      return;
+    }
+
+    if (html !== lastEmittedHtmlRef.current) {
+      const currentEditorHtml = editor.getHTML();
+      if (html !== currentEditorHtml) {
+        editor.commands.setContent(html || "<p></p>", false);
+        lastEmittedHtmlRef.current = editor.getHTML();
+      } else {
+        lastEmittedHtmlRef.current = html;
+      }
+    }
+  }, [editor, chapterId, html]);
+
+  useEffect(() => {
+    if (active && scrollRef.current) {
+      scrollRef.current.scrollTop = savedScrollTopRef.current;
+    }
+  }, [active]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      getEditor: () => editor,
+
+      applyWorkSkinClass(className: string, mode: "span" | "div") {
+        if (!editor || !className.trim()) return;
+        const cleanClass = className.trim();
+
+        if (mode === "span") {
+          if (editor.state.selection.empty) {
+            const label = "styled text";
+            const from = editor.state.selection.from;
+            editor
+              .chain()
+              .focus()
+              .insertContent(`<span class="${cleanClass}">${label}</span>`)
+              .setTextSelection({ from, to: from + label.length })
+              .run();
+          } else {
+            editor
+              .chain()
+              .focus()
+              .setMark("workSkinSpan", { class: cleanClass })
+              .run();
+          }
+          return;
+        }
+
+        if (editor.isActive("workSkinDiv")) {
+          editor
+            .chain()
+            .focus()
+            .updateAttributes("workSkinDiv", { class: cleanClass })
+            .run();
+        } else {
+          editor
+            .chain()
+            .focus()
+            .wrapIn("workSkinDiv", { class: cleanClass })
+            .run();
+        }
+      },
+
+      removeWorkSkinClass(kind: "span" | "div" | "both" = "both") {
+        if (!editor) return;
+        if ((kind === "span" || kind === "both") && editor.isActive("workSkinSpan")) {
+          editor
+            .chain()
+            .focus()
+            .extendMarkRange("workSkinSpan")
+            .unsetMark("workSkinSpan")
+            .run();
+        }
+        if ((kind === "div" || kind === "both") && editor.isActive("workSkinDiv")) {
+          editor.chain().focus().lift("workSkinDiv").run();
+        }
+      },
+
+      getActiveWorkSkinInfo() {
+        if (!editor) return { spanClass: null, divClass: null };
+        const spanAttrs = editor.getAttributes("workSkinSpan");
+        const divAttrs = editor.getAttributes("workSkinDiv");
+        return {
+          spanClass: typeof spanAttrs?.class === "string" ? spanAttrs.class : null,
+          divClass: typeof divAttrs?.class === "string" ? divAttrs.class : null,
+        };
+      },
+
+      insertImageHtml(imgHtml: string) {
+        if (!editor || !imgHtml.trim()) return;
+        const srcMatch = imgHtml.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+        const altMatch = imgHtml.match(/\balt\s*=\s*["']([^"']*)["']/i);
+        if (srcMatch?.[1]) {
+          editor
+            .chain()
+            .focus()
+            .setImage({
+              src: srcMatch[1],
+              alt: altMatch?.[1] ?? "",
+            })
+            .run();
+          return;
+        }
+        editor.chain().focus().insertContent(imgHtml).run();
+      },
+
+      insertSceneBreak() {
+        if (!editor) return;
+        editor.chain().focus().setHorizontalRule().run();
+      },
+
+      insertLink(url: string, label?: string) {
+        if (!editor) return;
+        const cleanUrl = url.trim();
+        if (!cleanUrl) {
+          editor.chain().focus().unsetLink().run();
+          return;
+        }
+        if (editor.state.selection.empty && label?.trim()) {
+          editor
+            .chain()
+            .focus()
+            .insertContent({
+              type: "text",
+              text: label.trim(),
+              marks: [{ type: "link", attrs: { href: cleanUrl } }],
+            })
+            .run();
+          return;
+        }
+        editor
+          .chain()
+          .focus()
+          .extendMarkRange("link")
+          .setLink({ href: cleanUrl })
+          .run();
+      },
+
+      findMatches(query: string, matchCase: boolean): SearchResultSummary {
+        if (!editor || !query) {
+          searchCursorIndexRef.current = -1;
+          return { count: 0, currentIndex: 0 };
+        }
+        const matches = collectTextMatches(editor, query, matchCase);
+        if (matches.length === 0) {
+          searchCursorIndexRef.current = -1;
+          return { count: 0, currentIndex: 0 };
+        }
+        const cursorFrom = editor.state.selection.from;
+        let idx = matches.findIndex((m) => m.from >= cursorFrom);
+        if (idx === -1) idx = 0;
+        searchCursorIndexRef.current = idx;
+        const match = matches[idx];
+        editor.commands.setTextSelection({ from: match.from, to: match.to });
+        editor.commands.scrollIntoView();
+        return { count: matches.length, currentIndex: idx + 1 };
+      },
+
+      findNext(query: string, matchCase: boolean): SearchResultSummary {
+        if (!editor || !query) return { count: 0, currentIndex: 0 };
+        const matches = collectTextMatches(editor, query, matchCase);
+        if (matches.length === 0) {
+          searchCursorIndexRef.current = -1;
+          return { count: 0, currentIndex: 0 };
+        }
+        const selTo = editor.state.selection.to;
+        let nextIdx = matches.findIndex((m) => m.from >= selTo);
+        if (nextIdx === -1) nextIdx = 0;
+        searchCursorIndexRef.current = nextIdx;
+        const match = matches[nextIdx];
+        editor
+          .chain()
+          .focus()
+          .setTextSelection({ from: match.from, to: match.to })
+          .scrollIntoView()
+          .run();
+        return { count: matches.length, currentIndex: nextIdx + 1 };
+      },
+
+      findPrev(query: string, matchCase: boolean): SearchResultSummary {
+        if (!editor || !query) return { count: 0, currentIndex: 0 };
+        const matches = collectTextMatches(editor, query, matchCase);
+        if (matches.length === 0) {
+          searchCursorIndexRef.current = -1;
+          return { count: 0, currentIndex: 0 };
+        }
+        const selFrom = editor.state.selection.from;
+        let prevIdx = -1;
+        for (let i = matches.length - 1; i >= 0; i -= 1) {
+          if (matches[i].to <= selFrom) {
+            prevIdx = i;
+            break;
+          }
+        }
+        if (prevIdx === -1) prevIdx = matches.length - 1;
+        searchCursorIndexRef.current = prevIdx;
+        const match = matches[prevIdx];
+        editor
+          .chain()
+          .focus()
+          .setTextSelection({ from: match.from, to: match.to })
+          .scrollIntoView()
+          .run();
+        return { count: matches.length, currentIndex: prevIdx + 1 };
+      },
+
+      replaceCurrent(
+        query: string,
+        replacement: string,
+        matchCase: boolean,
+      ): SearchResultSummary {
+        if (!editor || !query) return { count: 0, currentIndex: 0 };
+        const matches = collectTextMatches(editor, query, matchCase);
+        if (matches.length === 0) return { count: 0, currentIndex: 0 };
+
+        const { from, to } = editor.state.selection;
+        let target = matches.find((m) => m.from === from && m.to === to);
+        if (!target) {
+          const idx =
+            searchCursorIndexRef.current >= 0 &&
+            searchCursorIndexRef.current < matches.length
+              ? searchCursorIndexRef.current
+              : 0;
+          target = matches[idx];
+        }
+
+        editor
+          .chain()
+          .focus()
+          .insertContentAt({ from: target.from, to: target.to }, replacement)
+          .run();
+
+        const remaining = collectTextMatches(editor, query, matchCase);
+        if (remaining.length === 0) {
+          searchCursorIndexRef.current = -1;
+          return { count: 0, currentIndex: 0 };
+        }
+        const afterPos = target.from + replacement.length;
+        let nextIdx = remaining.findIndex((m) => m.from >= afterPos);
+        if (nextIdx === -1) nextIdx = 0;
+        searchCursorIndexRef.current = nextIdx;
+        const nextMatch = remaining[nextIdx];
+        editor
+          .chain()
+          .setTextSelection({ from: nextMatch.from, to: nextMatch.to })
+          .scrollIntoView()
+          .run();
+        return { count: remaining.length, currentIndex: nextIdx + 1 };
+      },
+
+      replaceAll(
+        query: string,
+        replacement: string,
+        matchCase: boolean,
+      ): number {
+        if (!editor || !query) return 0;
+        const matches = collectTextMatches(editor, query, matchCase);
+        if (matches.length === 0) return 0;
+
+        const tr = editor.state.tr;
+        for (let i = matches.length - 1; i >= 0; i -= 1) {
+          const m = matches[i];
+          tr.insertText(replacement, m.from, m.to);
+        }
+        editor.view.dispatch(tr);
+        searchCursorIndexRef.current = -1;
+        return matches.length;
+      },
+
+      focus() {
+        editor?.commands.focus();
+      },
+
+      getScrollTop() {
+        return scrollRef.current?.scrollTop ?? savedScrollTopRef.current;
+      },
+
+      setScrollTop(top: number) {
+        savedScrollTopRef.current = top;
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = top;
+        }
+      },
+    }),
+    [editor],
+  );
+
+  const canvasStyle = {
+    "--editor-prose-font": resolveProseFontStack(proseFont),
+    "--editor-prose-size": `${proseFontSize}px`,
+    "--editor-prose-line": `${Math.round(proseFontSize * 1.625)}px`,
+  } as CSSProperties;
+
+  return (
+    <div
+      ref={scrollRef}
+      className="rich-editor-scroll"
+      style={canvasStyle}
+      onScroll={(e) => {
+        savedScrollTopRef.current = e.currentTarget.scrollTop;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          editor?.commands.focus("end");
+        }
+      }}
+      onContextMenu={(e) => {
+        onContextMenu?.(e);
+      }}
+    >
+      <div className="rich-editor-canvas">
+        <EditorContent editor={editor} />
+      </div>
+    </div>
+  );
+});

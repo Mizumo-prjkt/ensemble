@@ -1,0 +1,368 @@
+export type EditorMode = "rich" | "html" | "css";
+export type ThemeMode = "reversi" | "paper-light" | "darker" | "dark";
+export type SkinFlavorMode = "ensemble" | "materialyou" | "kde" | "custom";
+export type ThemePreference = "system" | "paper-light" | "reversi" | "darker" | "material-you";
+export type ContextMenuStyle = "material-expressive" | "material-compact" | "material-tonal";
+
+export interface RecentProjectEntry {
+  path: string;
+  title: string;
+  chapterCount: number;
+  totalWords: number;
+  lastOpened: string;
+}
+
+export interface ChapterSummaryDto {
+  id: string;
+  title: string;
+  order: number;
+  wordCount: number;
+  unloaded: boolean;
+  dirty: boolean;
+}
+
+export interface ChapterDetailDto {
+  id: string;
+  index: number;
+  title: string;
+  html: string;
+  wordCount: number;
+}
+
+export interface ProjectMetadataDto {
+  title: string;
+  author: string;
+  rating: string;
+  archiveWarnings: string[];
+  categories: string[];
+  fandoms: string[];
+  relationships: string[];
+  characters: string[];
+  tags: string[];
+  createdDate: string;
+  modifiedDate: string;
+  lastModifiedBy: string;
+  filePath: string;
+  dirty: boolean;
+  isLegacyFormat: boolean;
+  workSkinCss: string;
+  totalWords: number;
+}
+
+export interface WorkspaceStateDto {
+  hasProject: boolean;
+  metadata: ProjectMetadataDto | null;
+  chapters: ChapterSummaryDto[];
+  activeChapterIndex: number;
+  activeChapter: ChapterDetailDto | null;
+  recentProjects: RecentProjectEntry[];
+}
+
+export interface DeletedChapterRestoreDto {
+  restoredIndex: number;
+  title: string;
+  workspace: WorkspaceStateDto;
+}
+
+export interface DiagnosticItemDto {
+  startPos: number;
+  length: number;
+  line: number;
+  col: number;
+  severity: "error" | "warning";
+  message: string;
+  fixHint: string;
+}
+
+export interface HtmlLintResponseDto {
+  issues: DiagnosticItemDto[];
+  errorCount: number;
+  warningCount: number;
+  summaryText: string;
+  detailLines: string[];
+}
+
+export interface CssLintResponseDto {
+  issues: DiagnosticItemDto[];
+  classNames: string[];
+  duplicates: string[];
+  orphanedWarnings: string[];
+  summaryText: string;
+}
+
+export interface ThemeTokensDto {
+  themeAttribute: "reversi" | "paper-light" | "darker";
+  surfaceBase: string;
+  surfaceContainer: string;
+  surfaceContainerHigh: string;
+  surfaceElevated: string;
+  textPrimary: string;
+  textSecondary: string;
+  accentPrimary: string;
+  accentPrimaryHover: string;
+  accentOnPrimary: string;
+  accentText: string;
+  accentTonalBg: string;
+  accentOnTonal: string;
+  borderSubtle: string;
+  borderOutline: string;
+  focusRing: string;
+  statusSuccess: string;
+  statusWarning: string;
+  statusDanger: string;
+  elevationOverlay: string;
+}
+
+export interface AppSettingsDto {
+  theme: string;
+  skinFlavor: string;
+  gpuAcceleration: boolean;
+  autoFormatHtml: boolean;
+  hoverElementInfo: boolean;
+  highlightErrors: boolean;
+  hoverErrorDetails: boolean;
+  mimicAo3Body: boolean;
+  allowMcpAccess: boolean;
+  allowApiAccess: boolean;
+  localLlmsMcpEnabled: boolean;
+  proseFont: string;
+  codeFont: string;
+  proseFontSize: number;
+  preserveTabState: boolean;
+  contextMenuStyle: ContextMenuStyle;
+}
+
+export interface ThemeStateDto {
+  currentTheme: string;
+  skinFlavor: string;
+  isDarkMode: boolean;
+  isOledMode: boolean;
+  isAo3Reversi: boolean;
+  isMaterialYou: boolean;
+  wallpaperName: string;
+  wallpaperStatus: string;
+  materialYouAccentHex: string;
+  tokens: ThemeTokensDto;
+  settings: AppSettingsDto;
+}
+
+export interface SnapshotSummaryDto {
+  hash: string;
+  author: string;
+  date: string;
+  message: string;
+}
+
+export interface SnapshotDiffDto {
+  hash: string;
+  diffText: string;
+}
+
+export interface PluginPermissionScopeDto {
+  label: string;
+  kind: "chapter" | "network" | "sandbox" | "ui";
+}
+
+export interface PluginInfoDto {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  filePath: string;
+  enabled: boolean;
+  quarantined: boolean;
+  quarantineReason: string;
+  lastError: string;
+  peakMemoryBytes: number;
+  lastExecMs: number;
+  allowedDomains: string[];
+  scopes: PluginPermissionScopeDto[];
+  toolbarActions: { label: string; funcName: string }[];
+}
+
+export interface SamplePluginCatalogItemDto {
+  id: string;
+  filename: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  category: "Formatting" | "AO3 Export" | "Lore & Notes" | "Work Skins";
+  scopes: PluginPermissionScopeDto[];
+  installed: boolean;
+}
+
+export interface PluginWidgetDescriptorDto {
+  id: string;
+  kind: "label" | "input" | "textarea" | "button";
+  text: string;
+  value: string;
+  callback: string | null;
+}
+
+export interface PluginWindowDescriptorDto {
+  pluginId: string;
+  title: string;
+  visible: boolean;
+  widgets: PluginWidgetDescriptorDto[];
+}
+
+export interface PluginExecutionResultDto {
+  workspaceModified: boolean;
+  statusMessage: string | null;
+  toastMessage: string | null;
+  logs: string[];
+  openWindow: PluginWindowDescriptorDto | null;
+  quarantines: { pluginId: string; pluginName: string; reason: string; targetUrl: string }[];
+  errors: string[];
+}
+
+export type PluginInstallProgressEvent =
+  | { event: "started"; data: { pluginId: string; name: string } }
+  | { event: "progress"; data: { pluginId: string; percent: number; stage: string } }
+  | { event: "completed"; data: { pluginId: string; success: boolean; message: string } };
+
+export interface McpStatusDto {
+  running: boolean;
+  port: number;
+  endpoint: string;
+  connectedClients: number;
+  discoveryFilePath: string;
+}
+
+export interface AgentActivityDto {
+  id: string;
+  agentName: string;
+  action: string;
+  summary: string;
+  timestamp: string;
+}
+
+export interface LoreEntityDto {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  tags: string[];
+  associatedCharacters: string[];
+  chaptersReferenced: number[];
+}
+
+export interface LoreHistoryEventDto {
+  id: string;
+  title: string;
+  eraOrDate: string;
+  summary: string;
+  impact: string;
+  involvedEntities: string[];
+  storyChapter: number;
+}
+
+export interface LoreConflictDto {
+  id: string;
+  title: string;
+  description: string;
+  severity: string;
+  status: string;
+  chapterA: number;
+  chapterB: number;
+}
+
+export interface LoreGraphNodeDto {
+  id: string;
+  label: string;
+  nodeType: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  notes: string;
+}
+
+export interface LoreGraphConnectorDto {
+  fromId: string;
+  toId: string;
+  label: string;
+  style: string;
+}
+
+export interface LoreGraphDto {
+  title: string;
+  nodes: LoreGraphNodeDto[];
+  connectors: LoreGraphConnectorDto[];
+  rawDsl: string;
+}
+
+export interface LoreWorkspaceDto {
+  entities: LoreEntityDto[];
+  historyEvents: LoreHistoryEventDto[];
+  conflicts: LoreConflictDto[];
+  graph: LoreGraphDto;
+}
+
+export interface Ao3AuthStatusDto {
+  authenticated: boolean;
+  username: string;
+  pseuds: string[];
+}
+
+export interface Ao3WorkSummaryDto {
+  workId: number;
+  title: string;
+  author: string;
+  fandoms: string[];
+  words: number;
+  chapters: string;
+  isDraft: boolean;
+}
+
+export interface Ao3WorkSkinDto {
+  skinId: number;
+  title: string;
+  cssPreview: string;
+}
+
+export interface OsProcessTelemetryDto {
+  pid: number;
+  name: string;
+  status: string;
+  cpuPercent: number;
+  memoryBytes: number;
+}
+
+export interface TaskManagerTelemetryDto {
+  appVersion: string;
+  osName: string;
+  cpuCount: number;
+  totalMemoryBytes: number;
+  usedMemoryBytes: number;
+  processMemoryBytes: number;
+  loadedChapters: number;
+  offloadedChapters: number;
+  autosavedDirtyChapters: number;
+  activeChapterRamBytes: number;
+  offloadedDiskBytes: number;
+  workSkinCssBytes: number;
+  metadataAndSnapshotsBytes: number;
+  loreAndAgenticBytes: number;
+  processes: OsProcessTelemetryDto[];
+}
+
+export interface HelpTopicDto {
+  id: string;
+  icon: string;
+  title: string;
+  summary: string;
+  contentHtml: string;
+}
+
+export interface AboutInfoDto {
+  name: string;
+  version: string;
+  license: string;
+  description: string;
+  repository: string;
+  mcpPort: number;
+}

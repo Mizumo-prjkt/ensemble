@@ -62,6 +62,7 @@ pub struct McpTestResult {
 
 pub type McpMessageHandler = Arc<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
 
+#[derive(Default)]
 pub(crate) struct ServerSharedState {
     pub running: bool,
     pub actual_port: u16,
@@ -70,17 +71,6 @@ pub(crate) struct ServerSharedState {
     pub message_handler: Option<McpMessageHandler>,
 }
 
-impl Default for ServerSharedState {
-    fn default() -> Self {
-        Self {
-            running: false,
-            actual_port: 0,
-            sessions: HashMap::new(),
-            client_senders: HashMap::new(),
-            message_handler: None,
-        }
-    }
-}
 
 pub struct McpServer {
     pub(crate) state: Arc<Mutex<ServerSharedState>>,
@@ -151,10 +141,9 @@ impl McpServer {
         status: &str,
     ) {
         let mut guard = state.lock();
-        let entry = guard.sessions.entry(client_id).or_insert_with(|| {
-            let mut s = McpAgentSession::default();
-            s.id = format!("agent-{}", client_id);
-            s
+        let entry = guard.sessions.entry(client_id).or_insert_with(|| McpAgentSession {
+            id: format!("agent-{}", client_id),
+            ..Default::default()
         });
         if !name.trim().is_empty() {
             entry.name = name.trim().to_string();
@@ -314,7 +303,7 @@ impl McpServer {
                                                 break;
                                             }
                                             Some(outbound) = out_rx.recv() => {
-                                                if ws_write.send(Message::Text(outbound.into())).await.is_err() {
+                                                if ws_write.send(Message::Text(outbound)).await.is_err() {
                                                     break;
                                                 }
                                             }
@@ -332,11 +321,10 @@ impl McpServer {
                                                         };
                                                         if let Some(handler) = handler_opt {
                                                             if let Some(resp) = handler(client_id, text_str) {
-                                                                if !resp.is_empty() {
-                                                                    if ws_write.send(Message::Text(resp.into())).await.is_err() {
+                                                                if !resp.is_empty()
+                                                                    && ws_write.send(Message::Text(resp)).await.is_err() {
                                                                         break;
                                                                     }
-                                                                }
                                                             }
                                                         }
                                                     }
@@ -352,11 +340,10 @@ impl McpServer {
                                                             };
                                                             if let Some(handler) = handler_opt {
                                                                 if let Some(resp) = handler(client_id, text_str) {
-                                                                    if !resp.is_empty() {
-                                                                        if ws_write.send(Message::Text(resp.into())).await.is_err() {
+                                                                    if !resp.is_empty()
+                                                                        && ws_write.send(Message::Text(resp)).await.is_err() {
                                                                             break;
                                                                         }
-                                                                    }
                                                                 }
                                                             }
                                                         }

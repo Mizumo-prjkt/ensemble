@@ -3,248 +3,166 @@
 # Ensemble
 
 <p align="left">
-  <strong>Next-Generation AO3 Writing Suite, Work Skin Composer & Narrative Studio</strong>
+  <strong>Local-First AO3 Writing Studio, Work Skin Composer & Narrative Workspace</strong>
 </p>
-
-> [!WARNING]
-> **Ensemble - Rust Implementation is currently in an UNSTABLE / EXPERIMENTAL PREVIEW state.**
-> The entire codebase has undergone an ambitious, full architectural rewrite from C++ / Qt 6 to **Rust + GTK4 + Libadwaita + WebKitGTK 6.0** across an independent 7-crate Cargo workspace. APIs, UI components, and platform packaging are actively evolving. If you require battle-tested production stability, please stick to Qt variant for now.
 
 <p align="left">
-  A high-performance, memory-safe Rust desktop application built with <strong>GTK4</strong>, <strong>Libadwaita</strong>, and <strong>WebKitGTK 6.0</strong> for Archive of Our Own (AO3) authors. Adheres strictly to GNOME Human Interface Guidelines (HIG) with native transient modal dialogs, system color scheme switches, a distraction-free WYSIWYG composer, live AO3 HTML source synchronization, authentic Work Skin rendering, direct AO3 work/series import, visual lore mapping, sandboxed <code>.er</code> plugins, local/cloud AI co-authoring via MCP, and native ZSTD project archiving.
+  Ensemble is a desktop creative writing studio built for Archive of Our Own (AO3) authors using <strong>Tauri v2</strong>, <strong>React 19</strong>, <strong>TypeScript</strong>, and a 7-crate <strong>Rust</strong> backend workspace. It combines a TipTap/ProseMirror rich text editor, CodeMirror 6 Raw HTML and Work Skin CSS editors, live <code>#workskin</code> preview, AO3 HTML sanitization and inline diagnostics, visual lore mapping (<code>.grph</code>), revision snapshots, sandboxed <code>.er</code> plugins, and an embedded Model Context Protocol (MCP) server inside portable <code>.ao3proj</code> Zstandard archives.
 </p>
 
----
+<br clear="left"/>
 
-## ✨ Key Features
-
-- 🎭 **Authentic Work Skin Preview**: Powered by native `WebKitGTK 6.0` (`webkit6`) supporting 100% of AO3 Work Skin features (`border-radius`, `box-shadow`, custom cards like `.chapter-card` and `.liyue-box`, multi-theme skins, and custom typography).
-- 🎨 **GNOME Human Interface Guidelines (HIG) Compliance**: Native Libadwaita widgets (`adw::HeaderBar`, `adw::PreferencesWindow`, `adw::ToastOverlay`), transient modal dialogs, and seamless Wayland / KDE Plasma integration.
-- 🌓 **Native GTK Theme & Color Scheme Switches**: Native light/dark switches via `adw::StyleManager` with zero custom CSS hacks or wallpaper extraction conflicts.
-- ⚡ **Zero-Jump Live Preview**: Real-time DOM mutation engine updates your live preview as you type while preserving your scroll position with 100% precision.
-- 📥 **Direct AO3 Import & Crawler Extraction**: Authenticate with your AO3 account (via Session Cookie or login) to import multi-chapter works, series, co-authored stories, and custom Work Skins. The built-in crawler automatically extracts ratings, archive warnings, relationship tags, character rosters, and summaries.
-- 🎨 **Work Skin Composer & Visual Inspector**: Edit custom CSS with syntax highlighting, auto-detect classes, apply styles via context menus, and sync Work Skins with AO3 via the built-in Skin Diff Tool.
-- 🧩 **Sandboxed Scripting Plugins (`.er`) [Beta]**: Extend Ensemble using a custom Python-like DSL and tree-walking AST interpreter written in pure Rust (`#![forbid(unsafe_code)]`). Runs in isolated worker threads with memory caps (8 MB), execution watchdogs (150,000 steps / 250ms), declarative UI compositing, granular permissions, strict HTTPS enforcement, anti-diversion quarantine, and persistent audit logging.
-- 🗺️ **Visual Lore Graph & Narrative Mapping (`.grph`)**: Dedicated 2D canvas for mapping out characters, factions, artifacts, and plot conflicts using Ensemble's independent `.grph` DSL language with a strict binary header (`\x89GRPH\x01\r\n`).
-- ⚙️ **Project Properties & AO3 Metadata Hub**: Manage ratings, archive warnings, relationship categories, cast lists, fandoms, freeform tags, preface notes, and postscript end notes in one unified hub serialized into `metadata.xml`.
-- 🖼️ **URL-Based Image Embed Attachments**: Easily embed external images with live aspect-ratio previews, custom alignment, and 1-click HTML snippet generation, with automatic detection during AO3 story import.
-- 📜 **Git-Like Revision History (`history.cmt`)**: Internal commit ledger tracking 12-char SHA-1 commit hashes, author attributions, ISO timestamps, and commit messages inside your project file.
-- 🤖 **Model Context Protocol (MCP) & Local LLM Support**: Embedded loopback WebSocket server (`ws://127.0.0.1:26303`) and Stdio bridge for AI pair-programmers (Google Antigravity, Claude, Cursor) plus beta support for local, privacy-first models (Ollama, llama.cpp, LM Studio, Jan).
-- 🌓 **Dynamic Theme Engine & Design Systems**: Choose between Light, Dark, Darker (OLED pure black #000000), and official AO3 Reversi themes, paired with Android Material You (dynamic wallpaper hue extraction), KDE Breeze, or clean Slint widget styling with mutual exclusivity guards.
-- 🗺️ **Proportional Minimap Sidebar**: High-visibility scrollbar minimap offering an instant visual overview of your document structure with color-coded syntax highlights.
-- 🔀 **Split Workspace**: Simultaneous WYSIWYG rich text editor, live AO3 HTML source view, and Work Skin CSS editor with debounced auto-sync.
-- 📑 **Chapter Management & Filter Search**: Add, rename, delete, reorder chapters, and filter long chapter lists instantly with a built-in search bar.
-- 🚀 **Single-Instance Application**: Direct integration with system file managers to open `.ao3proj` files seamlessly without creating duplicate processes (verified via PID and boot ID).
+> [!NOTE]
+> Ensemble v1.3.0 has transitioned from its legacy GTK4/Libadwaita and Qt 6 shells to **Tauri v2 + React 19 + TypeScript**, retaining the six UI-agnostic Rust core crates while delivering an Editorial Material 3 desktop interface across Linux, Windows, and macOS.
 
 ---
 
-## 🧱 Modular Rust Workspace Architecture
+## Key Features
 
-Ensemble v1.3.0 is partitioned into 7 decoupled, thread-safe Cargo crates:
+- **Editorial Material 3 Desktop Shell:** Custom 40px frameless Tauri titlebar with edge resize handles, `AO3 Reversi` dark mode, `Paper Light`, `OLED Darker`, `Follow System`, and optional `Material You` wallpaper accent extraction, paired with bundled offline fonts (`Plus Jakarta Sans`, `Literata`, `IBM Plex Mono`, and `Material Symbols Rounded`).
+- **Three-Mode Synchronized Editor (Zero State Loss):** Switch freely between **Rich Text** (TipTap/ProseMirror configured with an AO3-safe HTML schema and `span`/`div` Work Skin class support), **Raw HTML** (CodeMirror 6), and **Work Skin CSS** (CodeMirror 6) while preserving scroll position, cursor selection, and undo history.
+- **Live AO3 `#workskin` Preview & Diagnostics:** Side-by-side resizable preview with `Default` and `Reversi` toggles, real-time `ensemble-html` AO3 tag/attribute linting, inline squiggles, a collapsible diagnostics banner with `Jump to line`, and one-click sanitized `Copy AO3 HTML`.
+- **Material 3 Context Menu (No Native `Inspect Element`):** Custom right-click menu across Rich Text, Raw HTML, Work Skin CSS, and text inputs with a quick formatting strip, `Work Skin Style` apply/remove submenu, clipboard actions, and three switchable menu styles (`Material 3 Expressive`, `Material 3 Compact`, and `Material 3 Tonal`) persisted in Settings.
+- **Chapter Management & Undo Recovery:** Collapsible sidebar rail and accordion chapter list with zero-dead-space rows, hover/focus fade-overlay actions (`Rename`, `Move Up`, `Move Down`, `Duplicate`, `Delete`), `Alt+Up`/`Alt+Down` keyboard reordering, memory offloading for large multi-chapter works, and non-blocking Undo toasts on chapter deletion.
+- **Direct AO3 Import:** Authenticate with your AO3 session cookie to browse works, drafts, and Work Skins and import multi-chapter works directly into Ensemble.
+- **Visual Lore & Narrative Studio (`.grph`):** Manage story entities, chronological timeline events, canon conflicts, and an interactive SVG Lore Graph backed by Ensemble's `.grph` DSL (`\x89GRPH\x01\r\n`).
+- **Built-in Revision Snapshots (`history.cmt`):** Record named checkpoints and inspect line-by-line unified diffs directly inside your `.ao3proj` archive without needing Git installed.
+- **Sandboxed Scripting Plugins (`.er`):** Extend Ensemble with a pure-Rust (`#![forbid(unsafe_code)]`) AST interpreter enforcing resource limits, declarative UI windows, HTTPS-only mediated networking, and anti-redirect/homograph quarantine.
+- **Embedded MCP Server (`ws://127.0.0.1:26303`):** Local WebSocket MCP server and stdio bridge exposing 36 tools and 8 resources for local AI writing and editing assistants (Claude Desktop, Claude Code, Cursor, Antigravity, and local LLMs).
+- **Cross-Platform Task Manager & Single Instance:** Inspect live OS/RAM/chapter memory telemetry via `sysinfo` and open `.ao3proj` files cleanly from your file manager without spawning duplicate instances.
 
-| Crate | Responsibility |
+---
+
+## Architecture
+
+Ensemble separates domain logic into six pure Rust crates, linked into a dedicated Tauri v2 shell crate and a React 19 + TypeScript web frontend:
+
+| Component | Responsibility |
 |---|---|
-| [`ensemble-core`](crates/ensemble-core) | `.ao3proj` Zstandard container, `ProjectSerializer`, Chapter metadata, Lore Graph (`.grph`), Diff engine, and paths |
-| [`ensemble-html`](crates/ensemble-html) | AO3 tag whitelist, HTML sanitizer (`b->strong`, `i->em`), HTML/CSS linter, and spellchecker |
-| [`ensemble-theme`](crates/ensemble-theme) | Light/Dark/OLED/Reversi palettes, Material You wallpaper hue extraction, and mutual exclusivity guards |
-| [`ensemble-plugin-engine`](crates/ensemble-plugin-engine) | `#![forbid(unsafe_code)]` memory-safe `.er` DSL lexer, parser, AST interpreter, sandbox watchdogs, and quarantine |
-| [`ensemble-net`](crates/ensemble-net) | AO3 authenticated web scraper, Cloudflare-compatible session handling, and update checker |
-| [`ensemble-mcp`](crates/ensemble-mcp) | Embedded WebSocket server (`ws://127.0.0.1:26303`), 36 MCP tools, 8 `ensemble://` resources, and stdio bridge |
-| [`ensemble-app`](crates/ensemble-app) | GTK4 + Libadwaita GUI entrypoint, WebKitGTK 6.0 preview, dialogs, single-instance lock, and CLI argument handler |
+| [`crates/ensemble-core`](crates/ensemble-core) | `.ao3proj` Zstandard container, `ProjectSerializer`, chapter offloading, Lore Graph (`.grph`), diff engine, and app paths |
+| [`crates/ensemble-html`](crates/ensemble-html) | AO3 tag whitelist, `Ao3HtmlSanitizer`, `HtmlLinter`, `CssLinter`, `HtmlFormatter`, and `SpellChecker` |
+| [`crates/ensemble-theme`](crates/ensemble-theme) | `ThemeManager`, `AppTheme` (`Light`, `Dark`, `Darker`, `Ao3Reversi`), `SkinFlavor`, and Material You wallpaper color extraction |
+| [`crates/ensemble-plugin-engine`](crates/ensemble-plugin-engine) | `#![forbid(unsafe_code)]` `.er` lexer, parser, AST evaluator, `ResourceGuard`, and HTTPS domain quarantine |
+| [`crates/ensemble-net`](crates/ensemble-net) | Authenticated AO3 client, HTML work/skin parser, session management, and update checker |
+| [`crates/ensemble-mcp`](crates/ensemble-mcp) | Embedded WebSocket MCP server (`ws://127.0.0.1:26303`), 36 tools, 8 resources, stdio bridge, and client config installer |
+| [`crates/ensemble-tauri`](crates/ensemble-tauri) | Tauri v2 desktop entrypoint, IPC commands, scoped ACL capabilities, CLI flags, single-instance lock, and `sysinfo` telemetry |
+| [`src/`](src) | React 19 + TypeScript + Vite Editorial Material 3 UI, TipTap rich text editor, CodeMirror 6 code editors, and bundled fonts/icons |
 
 ---
 
-## 🧩 [Beta] Sandboxed Scripting Plugins (`.er`)
+## Sandboxed Scripting Plugins (`.er`)
 
-Ensemble includes a custom, memory-bounded, Python-like scripting engine designed specifically for third-party plugins (<b><code>.er</code></b>, Ensemble Runner scripts) without freezing the UI or risking host stability:
+Ensemble runs third-party `.er` scripts inside a pure-Rust sandbox (`#![forbid(unsafe_code)]`):
 
-- **No Native Shared Libraries:** Does not load dynamic libraries (`.dll`, `.so`) or embed standard Python/Lua runtimes. Pure Rust lexer, recursive descent parser, and AST interpreter (`#![forbid(unsafe_code)]`).
-- **Worker Thread Isolation:** All plugin hooks execute inside isolated worker threads. Zero direct GUI pointers cross threads.
-- **Strict Resource Quotas (`ResourceGuard`):** 8 MB memory cap per plugin, 150,000 AST execution steps / 250ms watchdog per hook, and a 64-frame call stack depth cap.
-- **Declarative UI Compositing:** Plugins compose native dialog windows on the GUI thread via `ui.create_window()`, `add_label()`, `add_text()`, `add_input()`, and `add_button()`.
-- **Strict HTTPS & Anti-Diversion Quarantine:**
-  - All network traffic mediated by Ensemble strictly requires `https://`. Insecure `http://` or downgrade attempts trigger immediate security quarantine.
-  - Automatic HTTP redirects are forbidden. Any attempt to redivert traffic to another website terminates execution and **permanently quarantines the plugin** with an alert to report the incident to developers.
-- **Granular Permissions & Audit Logging:** Manage permissions (Editor Read, Editor Write, Storage, UI, Network) with per-domain whitelisting and view live audit trails in `plugin_activity.log`.
-- **Uninstallation Support:** 1-click clean deletion of `.er` scripts, manifest records, and private storage.
+- **No Native Shared Libraries:** Pure Rust lexer, parser, and tree-walking AST interpreter with zero native `.dll`/`.so` loading.
+- **Resource Quotas (`ResourceGuard`):** Enforces memory caps, AST step/execution watchdogs, and call-stack depth limits so scripts cannot freeze the editor.
+- **Declarative Plugin UI:** Plugins define dialog windows (`ui.create_window`, labels, inputs, textareas, and buttons) rendered natively inside Ensemble's Material 3 modal host.
+- **Strict HTTPS & Quarantine:** Network requests require `https://` on explicitly allowed domains. Insecure `http://`, redirects, or Unicode homograph spoofing attempts immediately quarantine and disable the plugin.
 
 ---
 
-## 🗺️ Visual Lore Graph & Narrative Studio (`.grph`)
+## Model Context Protocol (MCP) Integration
 
-Ensemble provides an independent narrative canvas engine for worldbuilders and fanfiction authors:
-- **Independent `.grph` Language:** Human-readable domain-specific language beginning with binary magic signature `\x89GRPH\x01\r\n`.
-- **Relationship Connectors:** Directed influence (`a -> b`), mutual connections (`a <-> b`), neutral links (`a -- b`), and plot conflict markers (`a -x b`).
-- **Comprehensive Project Lore Directory:**
-  ```text
-  lore/
-  ├── graphs/data.grph        (Primary narrative canvas layout)
-  ├── lore_data.json          (Codex of characters, factions, and artifacts)
-  ├── history.json            (Chronological backstory timeline)
-  ├── conflicts.json          (Detected continuity errors and plot holes)
-  ├── resolved.json           (Author rulings on resolved plot points)
-  └── plans.json              (Story follow-up hooks and future arcs)
-  ```
-
----
-
-## 🤖 Model Context Protocol (MCP) & AI Integration
-
-Ensemble exposes an embedded **Model Context Protocol (MCP)** server over localhost WebSocket (`ws://127.0.0.1:26303`) with a hybrid Stdio bridge for AI pair-programmers:
-
-- **Supported AI Environments:** Claude Desktop, Claude Code CLI, Cursor IDE, Gemini Antigravity, and Local LLMs (Ollama, llama.cpp, LM Studio, Jan, LocalAI).
-- **Available MCP Tools:**
-  `get_project_summary`, `list_chapters`, `get_chapter`, `update_chapter_html`, `add_chapter`, `delete_chapter`, `reorder_chapters`, `get_workskin_css`, `set_workskin_css`, `load_project`, `save_project`, `get_project_history`, `add_history_commit`, `get_lore_graph`, `update_lore_graph`, `add_lore_node`, `connect_lore_nodes`, `get_lore_data`, `manage_lore_data`, `update_project_metadata`, `list_image_embeds`, `insert_image_embed`, `post_agent_thought`, `get_agent_presence`, `register_agent_presence`, `get_agentic_summary`, `read_agentic_file`, `write_agentic_file`, `get_problems`, `get_preview_screenshot`.
+Ensemble runs an embedded localhost MCP WebSocket server at `ws://127.0.0.1:26303` with a stdio bridge for desktop AI tools. See [ENSEMBLE_MCP_MANUAL.md](ENSEMBLE_MCP_MANUAL.md) for the full tool reference.
 
 ```bash
-# 1-Click setup: Export configuration and schemas for Claude and Antigravity
+# Export MCP server configuration and manual into supported local agent directories
 ensemble --send-mcp-manual-to-agents
 
-# Diagnose loopback connectivity and reachability
+# Check embedded MCP server reachability
 ensemble --mcp-status
+
+# Run as a stdio JSON-RPC bridge connected to the active Ensemble window
+ensemble --mcp-bridge
 ```
 
 ---
 
-## 🎨 Themes & Design Systems
-
-- **Color Themes:**
-  - ☀️ **Light Mode:** High-contrast crisp bright palette (`#0f172a` primary text).
-  - 🌙 **Dark Mode:** Deep slate theme tailored for late-night authoring.
-  - 🖤 **Darker Mode (OLED):** Pure pitch black (`#000000`) for OLED power savings.
-  - 🔴 **AO3 Reversi Mode:** Authentic AO3 dark crimson reading palette (`#111111` dark background, `#990000` accents).
-- **Skin Flavors & Design Systems:**
-  - 🤖 **Android Material You:** Dynamically extracts the dominant accent color from your active desktop wallpaper (GNOME, KDE DBus, Windows Desktop) with authentic Material 3 pill buttons (20px radius).
-  - ✨ **Standard Ensemble:** Curated violet modern styling.
-  - 🖥️ **Slint Native:** Clean native desktop widgets.
-  - 🐧 **KDE UI:** Native Breeze design integration.
-- **Mutual Exclusivity Guard:** Due to contrasting color schemes, AO3 Reversi and Android Material You styling are mutually exclusive. Selecting Reversi disables Material You in the skin settings, and selecting Material You disables Reversi theme options.
-
----
-
-## ⌨️ Keyboard Shortcuts Reference
+## Keyboard Shortcuts
 
 | Shortcut | Action | Scope |
-|----------|--------|-------|
+|---|---|---|
 | `Ctrl+N` | New Project | Global |
 | `Ctrl+O` | Open Project (`.ao3proj`) | Global |
 | `Ctrl+S` | Save Project | Global |
-| `Ctrl+Shift+S` | Save Project As… | Global |
-| `Alt+Enter` | Project Properties & Metadata | Global |
-| `Ctrl+Shift+O` | Open Chapter Manager & Search | Global |
-| `Ctrl+Shift+L` | Lore Graph & Narrative Map | Global |
-| `Ctrl+Shift+A` | AI Agent Thoughts Monitor | Global |
-| `Ctrl+Shift+U` | [Beta] Plugin Manager | Global |
-| `Ctrl+Shift+M` | Insert Image Embed Attachment | Editor |
-| `Ctrl+Shift+I` | Import Work from AO3… | Global |
-| `Ctrl+Shift+C` | Copy AO3 Clean HTML to Clipboard | Global |
-| `Ctrl+P` | Toggle Side-by-Side Wry Preview | Global |
-| `Ctrl+Shift+P` | Pop Out Preview Window | Global |
-| `Ctrl+F` | Find Text | Editor |
-| `Ctrl+R` | Find and Replace Text | Editor |
-| `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+Shift+X` | Bold / Italic / Underline / Strikethrough | Editor |
-| `Ctrl+,` | Preferences & Settings | Global |
-| `F1` | Help & User Guide | Global |
-| `Ctrl+Alt+1` | Light Theme | Global |
-| `Ctrl+Alt+2` | Dark Mode | Global |
-| `Ctrl+Alt+3` | AO3 Reversi Mode | Global |
-| `Ctrl+Alt+4` | OLED Darker Mode | Global |
-| `Ctrl+Alt+T` | Cycle Themes | Global |
+| `Ctrl+Shift+S` | Save Project As | Global |
+| `Ctrl+P` | Toggle Side-by-Side AO3 Live Preview | Editor |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch to Rich Text / Raw HTML / Work Skin CSS | Editor |
+| `Ctrl+F` | Find in Chapter | Editor |
+| `Ctrl+R` | Find and Replace | Editor |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / Italic / Underline | Rich Text |
+| `Alt+Up` / `Alt+Down` | Move Focused Chapter Up / Down | Chapter Sidebar |
+| `Ctrl+,` | Open Settings & Preferences | Global |
+| `F1` | Open Help Guide | Global |
+| `Esc` | Close Active Menu, Popover, or Dialog | Global |
 
 ---
 
-## 🐘 The Elephant in the Room: "Wait, Do I Need to Know Git?"
+## Do I Need to Know Git?
 
-**Short answer: Absolutely not.**
+No. You do not need Git installed, a GitHub account, or terminal commands to use Ensemble's revision history.
 
-When writers see technical terms like *"Git-like commit ledger"*, *"12-char SHA-1 hashes"*, or *"line-by-line unified diffs"*, the immediate reaction is often panic:
-> *"Do I need to install Git? Do I have to open a black terminal window and type `git rebase`? Do I need a GitHub account? What if I accidentally delete my story with a merge conflict?!"*
-
-Let's clear the air completely:
-
-1. **Zero Git Required:** You do **not** need Git installed on your computer. You never touch a terminal, you never run command-line tools, and you don't need a GitHub account.
-2. **Why We Borrowed the Idea from Git:**
-   Software developers have enjoyed a superpower for decades that creative writers have sorely lacked: **the ability to save checkpoints with commit notes, inspect line-by-line diffs, and never lose a single sentence.**
-   Traditional writers usually end up with a folder full of messy files like:
-   `Chapter_2_draft_v2_final_REALLY_FINAL_comments.docx`.
-3. **How It Works Behind the Scenes in Ensemble:**
-   - Every `.ao3proj` project archive contains its own internal, automatic history ledger (`history.cmt`) and snapshot diffs (`history/`).
-   - Whenever you save or record a milestone, Ensemble creates a lightweight snapshot tracking what changed.
-   - Open **File → Properties → 📜 Revision History** (<kbd>Alt+Enter</kbd>) anytime to browse your revision timeline. You'll see author signatures, dual local/UTC timestamps, and visual line-by-line diffs showing exactly what was added in green (`+`) and removed in red (`-`).
-   - No merge conflicts, no detached HEAD states, and no cryptic terminal errors.
-4. **For Coders & Technical Writers:**
-   If you *are* a developer who loves Git and wants to track your `.ao3proj` files in a real Git repository, you can! Because `.ao3proj` is a deterministic Zstandard archive containing clean text structures, it plays nicely with backup scripts and version control. Furthermore, connected AI agents via MCP can read and record snapshots programmatically using `get_project_history` and `add_history_commit`.
+Every `.ao3proj` archive stores its own internal snapshot ledger (`history.cmt`) and unified diffs (`history/`). Open **Snapshots** from the workspace sidebar or application menu at any time to save a checkpoint with a note and inspect line-by-line additions and removals. If you already use Git, `.ao3proj` files and the MCP history tools (`get_project_history`, `add_history_commit`) work cleanly alongside external workflows.
 
 ---
 
-## 📄 Project File Format (`.ao3proj`)
+## Project File Format (`.ao3proj`)
 
-Ensemble saves stories in a unified binary container compressed with **Zstandard (ZSTD)**, with optional **AES-256-GCM** encryption:
-- `manifest.json`: Project schema, chapters index, and revision pointer.
-- `metadata.xml`: Structured AO3 tags, ratings, warnings, fandoms, relationships, and author notes.
-- `history.cmt`: Git-like commit ledger tracking 12-char SHA-1 hashes and commit notes.
-- `chapters/`: Individual chapter HTML drafts.
+Stories are stored in a portable Zstandard-compressed (`.ao3proj`) archive:
+
+- `manifest.json`: Project schema, chapter index, and revision metadata.
+- `metadata.xml`: AO3 rating, archive warnings, categories, fandoms, relationships, characters, and freeform tags.
+- `chapters/`: Individual chapter HTML files (1-based indexing with memory offloading for inactive chapters).
 - `workskin.css`: Custom AO3 Work Skin stylesheet.
-- `lore/`: Narrative graph (`.grph`), entities, timelines, conflicts, and plans.
-- `agentic-datas/`: Shared (5 MB) and private (20 MB) AI memory workspaces.
+- `history.cmt` & `history/`: Snapshot commit log and unified diffs.
+- `lore/`: Narrative graph (`.grph`), entities, timeline events, conflicts, and story plans.
+- `agentic-datas/`: Shared and per-agent AI workspace memory.
 
 ---
 
-## 🛠️ System Requirements & Dependencies
+## System Requirements & Building from Source
 
-### Arch Linux
-```bash
-sudo pacman -S rust cargo pkgconf webkit2gtk-4.1 gtk3 openssl
-```
+### Prerequisites
+- **Rust:** Stable toolchain (`rustup.rs`, Rust 1.80+)
+- **Node.js & pnpm:** Node.js 20+ and `pnpm`
+- **Linux system libraries:**
+  - **Arch Linux:** `sudo pacman -S rust cargo pkgconf webkit2gtk-4.1 gtk3 librsvg openssl`
+  - **Debian / Ubuntu (22.04 / 24.04+):** `sudo apt install cargo rustc pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev`
+  - **Fedora:** `sudo dnf install cargo rust pkgconfig webkit2gtk4.1-devel gtk3-devel librsvg2-devel openssl-devel`
+- **Windows:** MSVC Build Tools (`x86_64-pc-windows-msvc`) and Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11).
 
-### Debian / Ubuntu (22.04 / 24.04+)
-```bash
-sudo apt install cargo rustc pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev
-```
-
-### Fedora
-```bash
-sudo dnf install cargo rust pkgconfig webkit2gtk4.1-devel gtk3-devel openssl-devel
-```
-
-### Windows (MSVC)
-- Rust 1.80+ (installed via [rustup.rs](https://rustup.rs))
-- Visual Studio C++ Build Tools (MSVC `x86_64-pc-windows-msvc`)
-- Microsoft Edge WebView2 Runtime (installed by default on Windows 10/11)
-
----
-
-## 🚀 Building & Packaging
-
-Ensemble can be built directly with Cargo or orchestrated via the unified `build.py` script:
+### Development & Build Commands
 
 ```bash
-# Build workspace in debug mode
-cargo build --workspace
+# 1. Clone the repository
+git clone https://github.com/Mizumo-prjkt/ensemble.git
+cd ensemble
 
-# Run complete workspace test suite (all 7 crates)
+# 2. Install frontend dependencies (includes @tauri-apps/cli)
+pnpm install
+
+# 3. Launch Ensemble in Tauri v2 dev mode (hot-reloading Vite + Rust backend)
+(cd crates/ensemble-tauri && pnpm exec tauri dev)
+
+# 4. Build a debug binary without OS installers
+(cd crates/ensemble-tauri && pnpm exec tauri build --debug --no-bundle)
+
+# 5. Build a production release with native installers
+(cd crates/ensemble-tauri && pnpm exec tauri build)
+
+# 6. Run typechecks, Rust Clippy, and all workspace tests
+pnpm typecheck && pnpm build
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-
-# Run unified build script (Release binary staged to build/ensemble)
-python3 build.py --target linux --build-type Release
-
-# Run automated test suite via build script
-python3 build.py --target linux --test
-
-# Packaging (AppImage bundle)
-python3 build.py --target linux --package AppImage
 ```
 
 ---
 
-## 📜 License & Community
+## Repository, License & Legal Notice
 
-- **License**: MIT License ([LICENSE](LICENSE))
-- **Code of Conduct**: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- **Security Policy**: [SECURITY.md](SECURITY.md)
+- **Repository:** [https://github.com/Mizumo-prjkt/ensemble](https://github.com/Mizumo-prjkt/ensemble)
+- **License:** MIT License ([LICENSE](LICENSE))
+- **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Security Policy:** [SECURITY.md](SECURITY.md)
 
-Ensemble is 100% free and open-source software licensed under the permissive MIT License. Unlike earlier C++ / Qt releases, Ensemble v1.3.0 is built natively in Rust utilizing Slint and platform-native webviews via Wry (WebKitGTK on Linux, WebView2 on Windows), requiring zero LGPL runtime bundling.
-
-## ⚖️ Legal Notice
-
-Ensemble is an independent community project and is not affiliated with, endorsed by, or associated with Archive of Our Own (AO3) or the Organization for Transformative Works (OTW). AO3 and OTW are registered trademarks of the Organization for Transformative Works.
+Ensemble is an independent open-source project and is not affiliated with, endorsed by, or associated with Archive of Our Own (AO3) or the Organization for Transformative Works (OTW). AO3 and OTW are registered trademarks of the Organization for Transformative Works.

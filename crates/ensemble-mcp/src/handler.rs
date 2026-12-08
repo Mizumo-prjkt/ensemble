@@ -19,26 +19,20 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+#[derive(Default)]
 pub struct McpWorkspaceState {
     pub project: Option<Ao3Project>,
     pub active_chapter_index: usize,
     pub activity_events: Vec<AgentActivityEvent>,
 }
 
-impl Default for McpWorkspaceState {
-    fn default() -> Self {
-        Self {
-            project: None,
-            active_chapter_index: 0,
-            activity_events: Vec::new(),
-        }
-    }
-}
+
+type ActivityListeners = Mutex<Vec<Arc<dyn Fn(&AgentActivityEvent) + Send + Sync>>>;
 
 pub struct McpHandler {
     server_state: Arc<Mutex<ServerSharedState>>,
     workspace: Arc<Mutex<McpWorkspaceState>>,
-    activity_listeners: Mutex<Vec<Arc<dyn Fn(&AgentActivityEvent) + Send + Sync>>>,
+    activity_listeners: ActivityListeners,
     ui_refresh_listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 

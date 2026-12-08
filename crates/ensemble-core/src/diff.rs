@@ -64,7 +64,9 @@ impl RgbColor {
     }
 }
 
-static COLOR_CACHE: Lazy<Mutex<HashMap<(String, String), Option<RgbColor>>>> =
+type ColorCacheMap = HashMap<(String, String), Option<RgbColor>>;
+
+static COLOR_CACHE: Lazy<Mutex<ColorCacheMap>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub struct DiffUtil;
@@ -203,7 +205,7 @@ impl DiffUtil {
         {
             let cache = COLOR_CACHE.lock();
             if let Some(cached) = cache.get(&cache_key) {
-                return cached.clone();
+                return *cached;
             }
         }
 
@@ -218,7 +220,7 @@ impl DiffUtil {
         }
 
         let mut found_color = None;
-        for part in decls.split(|c| c == ';' || c == '|') {
+        for part in decls.split([';', '|']) {
             let prop = part.trim();
             if let Some((k, v)) = prop.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("color") {
@@ -236,7 +238,7 @@ impl DiffUtil {
             if cache.len() > 500 {
                 cache.clear();
             }
-            cache.insert(cache_key, found_color.clone());
+            cache.insert(cache_key, found_color);
         }
 
         found_color

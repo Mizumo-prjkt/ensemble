@@ -89,14 +89,13 @@ impl ResourceGuard {
             ));
         }
         // Check wall-clock time every 256 steps
-        if (self.steps & 0xFF) == 0 {
-            if self.start_time.elapsed().as_millis() as u64 > self.limits.max_time_ms {
+        if (self.steps & 0xFF) == 0
+            && self.start_time.elapsed().as_millis() as u64 > self.limits.max_time_ms {
                 return Err(ScriptTrap::new(
                     "Execution aborted: time limit exceeded (250ms max)",
                     line,
                 ));
             }
-        }
         Ok(())
     }
 

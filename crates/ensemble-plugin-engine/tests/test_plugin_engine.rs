@@ -333,8 +333,10 @@ fn test_plugin_engine_full_suite() {
         assert!(errs[0].1.contains("PermissionError"));
 
         // Enable allowNetwork, but leave api.example.com unchecked -> must still trap with domain PermissionError
-        let mut perms = PluginPermissions::default();
-        perms.allow_network = true;
+        let mut perms = PluginPermissions {
+            allow_network: true,
+            ..Default::default()
+        };
         perms
             .allowed_domains
             .insert("api.example.com".to_string(), false);
@@ -363,8 +365,10 @@ fn test_plugin_engine_full_suite() {
             )
             .is_ok()
         );
-        let mut down_perms = PluginPermissions::default();
-        down_perms.allow_network = true;
+        let mut down_perms = PluginPermissions {
+            allow_network: true,
+            ..Default::default()
+        };
         down_perms
             .allowed_domains
             .insert("api.example.com".to_string(), true);
@@ -402,8 +406,10 @@ fn test_plugin_engine_full_suite() {
             )
             .is_ok()
         );
-        let mut homo_perms = PluginPermissions::default();
-        homo_perms.allow_network = true;
+        let mut homo_perms = PluginPermissions {
+            allow_network: true,
+            ..Default::default()
+        };
         homo_perms
             .allowed_domains
             .insert("archiveofourown.org".to_string(), true);

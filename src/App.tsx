@@ -1,0 +1,1379 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  api,
+  copyToClipboard,
+  isTauriRuntime,
+  openProjectDialog,
+  readFromClipboard,
+  saveProjectDialog,
+} from "./lib/tauri";
+import type {
+  AppSettingsDto,
+  ContextMenuStyle,
+  DiagnosticItemDto,
+  EditorMode,
+  McpStatusDto,
+  PluginInfoDto,
+  PluginWindowDescriptorDto,
+  ProjectMetadataDto,
+  ThemePreference,
+  ThemeStateDto,
+  WorkspaceStateDto,
+} from "./types/ipc";
+import { EdgeResizeHandles } from "./components/shell/EdgeResizeHandles";
+import { Titlebar } from "./components/shell/Titlebar";
+import {
+  WorkspaceSidebar,
+  type WorkspaceDestination,
+} from "./components/shell/WorkspaceSidebar";
+import { StatusBar, type SaveStatusKind } from "./components/shell/StatusBar";
+import { EditorWorkspace } from "./components/editor/EditorWorkspace";
+import { WelcomeScreen } from "./screens/WelcomeScreen";
+import { SettingsScreen } from "./screens/SettingsScreen";
+import { PluginsScreen, type PluginsScreenTab } from "./screens/PluginsScreen";
+import { LoreScreen } from "./screens/LoreScreen";
+import { ProjectPropertiesModal } from "./components/modals/ProjectPropertiesModal";
+import { SnapshotsModal } from "./components/modals/SnapshotsModal";
+import { TaskManagerModal } from "./components/modals/TaskManagerModal";
+import { ImageEmbedModal } from "./components/modals/ImageEmbedModal";
+import { Ao3ImportModal } from "./components/modals/Ao3ImportModal";
+import { HelpAboutModal } from "./components/modals/HelpAboutModal";
+import { PluginWindowModal } from "./components/plugins/PluginWindowModal";
+import { UndoToast } from "./components/ui/UndoToast";
+import { ContextMenu, type ContextMenuItem } from "./components/ui/ContextMenu";
+import type { PopoverMenuItem } from "./components/ui/PopoverMenu";
+
+type AppView = "welcome" | "editor" | "settings" | "plugins" | "lore";
+type ActiveModal =
+  | "none"
+  | "properties"
+  | "snapshots"
+  | "task-manager"
+  | "image-embed"
+  | "ao3-import"
+  | "help"
+  | "about"
+  | "plugin-window";
+
+interface ToastState {
+  visible: boolean;
+  message: string;
+  tone: "info" | "success" | "warning" | "danger";
+  undoLabel?: string;
+  onUndo?: () => void;
+}
+
+const DEFAULT_THEME_STATE: ThemeStateDto = {
+  currentTheme: "reversi",
+  skinFlavor: "ensemble",
+  isDarkMode: true,
+  isOledMode: false,
+  isAo3Reversi: true,
+  isMaterialYou: false,
+  wallpaperName: "Default Palette",
+  wallpaperStatus: "AO3 Reversi editorial defaults",
+  materialYouAccentHex: "#990000",
+  tokens: {
+    themeAttribute: "reversi",
+    surfaceBase: "#141213",
+    surfaceContainer: "#1e1b1c",
+    surfaceContainerHigh: "#272325",
+    surfaceElevated: "#2f2a2c",
+    textPrimary: "#efeae6",
+    textSecondary: "#b5aca7",
+    accentPrimary: "#990000",
+    accentPrimaryHover: "#b31b1b",
+    accentOnPrimary: "#fff8f7",
+    accentText: "#f07a7a",
+    accentTonalBg: "#421c1e",
+    accentOnTonal: "#ffdad8",
+    borderSubtle: "#363032",
+    borderOutline: "#786e71",
+    focusRing: "#f07a7a",
+    statusSuccess: "#6ee7a0",
+    statusWarning: "#fbbf4d",
+    statusDanger: "#f87171",
+    elevationOverlay: "0 8px 24px rgba(0, 0, 0, 0.45)",
+  },
+  settings: {
+    theme: "reversi",
+    skinFlavor: "ensemble",
+    gpuAcceleration: true,
+    autoFormatHtml: true,
+    hoverElementInfo: true,
+    highlightErrors: true,
+    hoverErrorDetails: true,
+    mimicAo3Body: true,
+    allowMcpAccess: true,
+    allowApiAccess: false,
+    localLlmsMcpEnabled: false,
+    proseFont: "Literata",
+    codeFont: "IBM Plex Mono",
+    proseFontSize: 16,
+    preserveTabState: true,
+    contextMenuStyle: "material-expressive",
+  },
+};
+
+const DEFAULT_MCP_STATUS: McpStatusDto = {
+  running: true,
+  port: 26303,
+  endpoint: "ws://127.0.0.1:26303",
+  connectedClients: 0,
+  discoveryFilePath: "",
+};
+
+const TOKEN_CSS_VAR_KEYS: [keyof ThemeStateDto["tokens"], string][] = [
+  ["surfaceBase", "--color-surface-base"],
+  ["surfaceContainer", "--color-surface-container"],
+  ["surfaceContainerHigh", "--color-surface-container-high"],
+  ["surfaceElevated", "--color-surface-elevated"],
+  ["textPrimary", "--color-text-primary"],
+  ["textSecondary", "--color-text-secondary"],
+  ["accentPrimary", "--color-accent-primary"],
+  ["accentPrimaryHover", "--color-accent-primary-hover"],
+  ["accentOnPrimary", "--color-accent-on-primary"],
+  ["accentText", "--color-accent-text"],
+  ["accentTonalBg", "--color-accent-tonal-bg"],
+  ["accentOnTonal", "--color-accent-on-tonal"],
+  ["borderSubtle", "--color-border-subtle"],
+  ["borderOutline", "--color-border-outline"],
+  ["focusRing", "--color-focus-ring"],
+  ["statusSuccess", "--color-status-success"],
+  ["statusWarning", "--color-status-warning"],
+  ["statusDanger", "--color-status-danger"],
+  ["elevationOverlay", "--elevation-overlay"],
+];
+
+function applyDocumentTheme(themeState: ThemeStateDto, pref: ThemePreference): void {
+  const root = document.documentElement;
+  let attr = themeState.tokens.themeAttribute || "reversi";
+
+  if (pref === "system" && typeof window !== "undefined" && window.matchMedia) {
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    attr = prefersDark ? "reversi" : "paper-light";
+  }
+
+  root.setAttribute("data-theme", attr);
+  root.setAttribute(
+    "data-menu-style",
+    themeState.settings.contextMenuStyle || "material-expressive",
+  );
+
+  if (themeState.isMaterialYou) {
+    for (const [key, cssVar] of TOKEN_CSS_VAR_KEYS) {
+      root.style.setProperty(cssVar, themeState.tokens[key]);
+    }
+  } else {
+    for (const [, cssVar] of TOKEN_CSS_VAR_KEYS) {
+      root.style.removeProperty(cssVar);
+    }
+  }
+
+  const sizePx = Math.min(24, Math.max(12, themeState.settings.proseFontSize || 16));
+  root.style.setProperty("--prose-font-size", `${sizePx}px`);
+  root.style.setProperty("--prose-line-height", `${Math.round(sizePx * 1.625)}px`);
+}
+
+function derivePreferenceFromTheme(themeState: ThemeStateDto): ThemePreference {
+  if (themeState.isMaterialYou) return "material-you";
+  if (themeState.isOledMode) return "darker";
+  if (!themeState.isDarkMode) return "paper-light";
+  return "reversi";
+}
+
+export function App() {
+  const [workspace, setWorkspace] = useState<WorkspaceStateDto>({
+    hasProject: false,
+    metadata: null,
+    chapters: [],
+    activeChapterIndex: 0,
+    activeChapter: null,
+    recentProjects: [],
+  });
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const [themeState, setThemeState] = useState<ThemeStateDto>(DEFAULT_THEME_STATE);
+  const [themePref, setThemePref] = useState<ThemePreference>("reversi");
+  const [mcpStatus, setMcpStatus] = useState<McpStatusDto>(DEFAULT_MCP_STATUS);
+  const [plugins, setPlugins] = useState<PluginInfoDto[]>([]);
+  const [snapshotCount, setSnapshotCount] = useState(0);
+
+  const [view, setView] = useState<AppView>("welcome");
+  const [pluginsTab, setPluginsTab] = useState<PluginsScreenTab>("marketplace");
+  const [activeModal, setActiveModal] = useState<ActiveModal>("none");
+  const [activePluginWindow, setActivePluginWindow] = useState<PluginWindowDescriptorDto | null>(
+    null,
+  );
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [editorMode, setEditorMode] = useState<EditorMode>("rich");
+  const [showPreview, setShowPreview] = useState(true);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
+  const [htmlDiagnostics, setHtmlDiagnostics] = useState<DiagnosticItemDto[]>([]);
+  const [cssDiagnostics, setCssDiagnostics] = useState<DiagnosticItemDto[]>([]);
+  const [diagnosticsSummary, setDiagnosticsSummary] = useState("0 Problems");
+  const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
+  const [saveStatus, setSaveStatus] = useState<SaveStatusKind>("saved");
+  const [saveErrorDetail, setSaveErrorDetail] = useState<string | undefined>(undefined);
+  const [windowFocused, setWindowFocused] = useState(true);
+
+  const [toast, setToast] = useState<ToastState>({
+    visible: false,
+    message: "",
+    tone: "info",
+  });
+  const [inputContextMenu, setInputContextMenu] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    target: HTMLInputElement | HTMLTextAreaElement | null;
+  }>({ open: false, x: 0, y: 0, target: null });
+  const toastTimerRef = useRef<number | null>(null);
+  const htmlSaveTimerRef = useRef<number | null>(null);
+  const cssSaveTimerRef = useRef<number | null>(null);
+  const lintTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      tone: ToastState["tone"] = "info",
+      options?: { undoLabel?: string; onUndo?: () => void; durationMs?: number },
+    ) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({
+        visible: true,
+        message,
+        tone,
+        undoLabel: options?.undoLabel,
+        onUndo: options?.onUndo,
+      });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((prev) => ({ ...prev, visible: false }));
+      }, options?.durationMs ?? 5500);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast((prev) => ({ ...prev, visible: false }));
+  }, []);
+
+  const refreshAuxiliaryState = useCallback(async (hasProj: boolean) => {
+    try {
+      const [mcp, plugList] = await Promise.all([
+        api.getMcpStatus(),
+        api.listInstalledPlugins(),
+      ]);
+      setMcpStatus(mcp);
+      setPlugins(plugList);
+      if (hasProj) {
+        const snaps = await api.listSnapshots();
+        setSnapshotCount(snaps.length);
+      } else {
+        setSnapshotCount(0);
+      }
+    } catch {
+      // Auxiliary status refresh failures do not block editor interactivity
+    }
+  }, []);
+
+  const applyWorkspace = useCallback(
+    (next: WorkspaceStateDto, switchToEditorIfLoaded = false) => {
+      setWorkspace(next);
+      setSaveStatus(next.metadata?.dirty ? "dirty" : "saved");
+      setSaveErrorDetail(undefined);
+      if (switchToEditorIfLoaded && next.hasProject) {
+        setView("editor");
+      } else if (!next.hasProject && (view === "editor" || view === "lore")) {
+        setView("welcome");
+      }
+      void refreshAuxiliaryState(next.hasProject);
+    },
+    [refreshAuxiliaryState, view],
+  );
+
+  const bootstrapApp = useCallback(async () => {
+    setWorkspaceLoading(true);
+    setWorkspaceError(null);
+    try {
+      const [ws, theme, mcp, plugList] = await Promise.all([
+        api.getWorkspaceState(),
+        api.getThemeState(),
+        api.getMcpStatus(),
+        api.listInstalledPlugins(),
+      ]);
+      setWorkspace(ws);
+      setThemeState(theme);
+      const initialPref = derivePreferenceFromTheme(theme);
+      setThemePref(initialPref);
+      applyDocumentTheme(theme, initialPref);
+      setMcpStatus(mcp);
+      setPlugins(plugList);
+      setSaveStatus(ws.metadata?.dirty ? "dirty" : "saved");
+      if (ws.hasProject) {
+        setView("editor");
+        const snaps = await api.listSnapshots();
+        setSnapshotCount(snaps.length);
+      }
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void bootstrapApp();
+  }, [bootstrapApp]);
+
+  // Listen to backend Tauri events (MCP updates, agent activity, single-instance file open)
+  useEffect(() => {
+    let unlistenWs: (() => void) | null = null;
+    let unlistenOpen: (() => void) | null = null;
+    let unlistenActivity: (() => void) | null = null;
+
+    void api.onWorkspaceUpdated(async () => {
+      try {
+        const ws = await api.getWorkspaceState();
+        setWorkspace(ws);
+        setSaveStatus(ws.metadata?.dirty ? "dirty" : "saved");
+      } catch {
+        // Ignore transient background refresh errors
+      }
+    }).then((fn) => {
+      unlistenWs = fn;
+    });
+
+    void api.onOpenFileRequest(async (path) => {
+      try {
+        const ws = await api.openProjectFile(path);
+        applyWorkspace(ws, true);
+        showToast(`Opened ${ws.metadata?.title ?? "project"}`, "success");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    }).then((fn) => {
+      unlistenOpen = fn;
+    });
+
+    void api.onAgentActivity((ev) => {
+      showToast(`${ev.agentName}: ${ev.summary}`, "info");
+    }).then((fn) => {
+      unlistenActivity = fn;
+    });
+
+    return () => {
+      unlistenWs?.();
+      unlistenOpen?.();
+      unlistenActivity?.();
+    };
+  }, [applyWorkspace, showToast]);
+
+  // Track window focus for titlebar 0.65 opacity when unfocused
+  useEffect(() => {
+    const onFocus = () => setWindowFocused(true);
+    const onBlur = () => setWindowFocused(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+
+    let unlistenTauriFocus: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .onFocusChanged(({ payload: focused }) => {
+          setWindowFocused(focused);
+        })
+        .then((fn) => {
+          unlistenTauriFocus = fn;
+        });
+    }
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      unlistenTauriFocus?.();
+    };
+  }, []);
+
+  // Re-apply Follow System theme when OS preference changes
+  useEffect(() => {
+    applyDocumentTheme(themeState, themePref);
+    if (themePref !== "system" || typeof window === "undefined" || !window.matchMedia) {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => applyDocumentTheme(themeState, "system");
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [themeState, themePref]);
+
+  // Debounced HTML & CSS diagnostics
+  const activeHtml = workspace.activeChapter?.html ?? "";
+  const activeCss = workspace.metadata?.workSkinCss ?? "";
+
+  useEffect(() => {
+    if (!workspace.hasProject || !themeState.settings.highlightErrors) {
+      setHtmlDiagnostics([]);
+      setCssDiagnostics([]);
+      setDiagnosticsSummary("0 Problems");
+      return;
+    }
+
+    if (lintTimerRef.current !== null) {
+      window.clearTimeout(lintTimerRef.current);
+    }
+
+    lintTimerRef.current = window.setTimeout(() => {
+      void Promise.all([api.lintHtml(activeHtml), api.lintCss(activeCss)])
+        .then(([htmlRes, cssRes]) => {
+          setHtmlDiagnostics(htmlRes.issues);
+          setCssDiagnostics(cssRes.issues);
+          setDiagnosticsSummary(htmlRes.summaryText);
+        })
+        .catch(() => {});
+    }, 240);
+
+    return () => {
+      if (lintTimerRef.current !== null) {
+        window.clearTimeout(lintTimerRef.current);
+      }
+    };
+  }, [workspace.hasProject, activeHtml, activeCss, themeState.settings.highlightErrors]);
+
+  const diagnosticCounts = useMemo(() => {
+    const all = [...htmlDiagnostics, ...cssDiagnostics];
+    const errors = all.filter((d) => d.severity === "error").length;
+    const warnings = all.filter((d) => d.severity === "warning").length;
+    return { errors, warnings };
+  }, [htmlDiagnostics, cssDiagnostics]);
+
+  const handleSelectThemePreference = useCallback(
+    async (pref: ThemePreference) => {
+      setThemePref(pref);
+      try {
+        let next: ThemeStateDto;
+        if (pref === "system") {
+          const prefersDark =
+            typeof window !== "undefined" &&
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          await api.setSkinFlavor("ensemble");
+          next = await api.setTheme(prefersDark ? "reversi" : "paper-light");
+        } else if (pref === "material-you") {
+          await api.setSkinFlavor("materialyou");
+          next = await api.setTheme(themeState.isDarkMode ? "dark" : "light");
+        } else {
+          await api.setSkinFlavor("ensemble");
+          next = await api.setTheme(pref);
+        }
+        setThemeState(next);
+        applyDocumentTheme(next, pref);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [showToast, themeState.isDarkMode],
+  );
+
+  const handleNewProject = useCallback(async () => {
+    try {
+      const ws = await api.createNewProject();
+      applyWorkspace(ws, true);
+      showToast("Created new project", "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [applyWorkspace, showToast]);
+
+  const handleOpenRecent = useCallback(
+    async (path: string) => {
+      try {
+        const ws = await api.openProjectFile(path);
+        applyWorkspace(ws, true);
+        showToast(`Opened ${ws.metadata?.title ?? "project"}`, "success");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, showToast],
+  );
+
+  const handleOpenProject = useCallback(async () => {
+    try {
+      const path = await openProjectDialog();
+      if (!path) return;
+      await handleOpenRecent(path);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [handleOpenRecent, showToast]);
+
+  const flushPendingEdits = useCallback(async () => {
+    if (htmlSaveTimerRef.current !== null && workspace.activeChapter) {
+      window.clearTimeout(htmlSaveTimerRef.current);
+      htmlSaveTimerRef.current = null;
+      await api.updateChapterHtml(workspace.activeChapter.index, workspace.activeChapter.html);
+    }
+    if (cssSaveTimerRef.current !== null && workspace.metadata) {
+      window.clearTimeout(cssSaveTimerRef.current);
+      cssSaveTimerRef.current = null;
+      await api.updateWorkSkinCss(workspace.metadata.workSkinCss);
+    }
+  }, [workspace.activeChapter, workspace.metadata]);
+
+  const handleSaveProject = useCallback(
+    async (forcePrompt = false) => {
+      if (!workspace.hasProject || !workspace.metadata) return;
+      try {
+        setSaveStatus("saving");
+        await flushPendingEdits();
+        let targetPath = workspace.metadata.filePath;
+        if (forcePrompt || !targetPath) {
+          const chosen = await saveProjectDialog(workspace.metadata.title);
+          if (!chosen) {
+            setSaveStatus(workspace.metadata.dirty ? "dirty" : "saved");
+            return;
+          }
+          targetPath = chosen;
+        }
+        const ws = await api.saveProject(targetPath);
+        applyWorkspace(ws, false);
+        showToast(`Saved ${ws.metadata?.title ?? "project"}`, "success");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSaveStatus("error");
+        setSaveErrorDetail(msg);
+        showToast(`Could not save project: ${msg}`, "danger");
+      }
+    },
+    [applyWorkspace, flushPendingEdits, showToast, workspace.hasProject, workspace.metadata],
+  );
+
+  const handleReturnToWelcome = useCallback(async () => {
+    try {
+      await flushPendingEdits();
+      const ws = await api.closeProjectToWelcome();
+      applyWorkspace(ws, false);
+      setView("welcome");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [applyWorkspace, flushPendingEdits, showToast]);
+
+  const handleChapterHtmlChange = useCallback(
+    (html: string) => {
+      setSaveStatus("dirty");
+      setWorkspace((prev) => {
+        if (!prev.activeChapter) return prev;
+        const plainWords = html
+          .replace(/<[^>]*>/g, " ")
+          .replace(/&nbsp;/g, " ")
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean).length;
+        const chapters = prev.chapters.map((ch, idx) =>
+          idx === prev.activeChapter?.index ? { ...ch, wordCount: plainWords, dirty: true } : ch,
+        );
+        const totalWords = chapters.reduce((acc, c) => acc + c.wordCount, 0);
+        return {
+          ...prev,
+          chapters,
+          activeChapter: { ...prev.activeChapter, html, wordCount: plainWords },
+          metadata: prev.metadata ? { ...prev.metadata, dirty: true, totalWords } : null,
+        };
+      });
+
+      if (htmlSaveTimerRef.current !== null) {
+        window.clearTimeout(htmlSaveTimerRef.current);
+      }
+      const chIndex = workspace.activeChapter?.index ?? 0;
+      htmlSaveTimerRef.current = window.setTimeout(() => {
+        htmlSaveTimerRef.current = null;
+        void api.updateChapterHtml(chIndex, html).catch(() => {});
+      }, 280);
+    },
+    [workspace.activeChapter?.index],
+  );
+
+  const handleWorkSkinCssChange = useCallback((css: string) => {
+    setSaveStatus("dirty");
+    setWorkspace((prev) => ({
+      ...prev,
+      metadata: prev.metadata ? { ...prev.metadata, workSkinCss: css, dirty: true } : null,
+    }));
+
+    if (cssSaveTimerRef.current !== null) {
+      window.clearTimeout(cssSaveTimerRef.current);
+    }
+    cssSaveTimerRef.current = window.setTimeout(() => {
+      cssSaveTimerRef.current = null;
+      void api.updateWorkSkinCss(css).catch(() => {});
+    }, 280);
+  }, []);
+
+  const handleSelectChapter = useCallback(
+    async (index: number) => {
+      try {
+        await flushPendingEdits();
+        const ws = await api.selectChapter(index);
+        applyWorkspace(ws, false);
+        setView("editor");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, flushPendingEdits, showToast],
+  );
+
+  const handleAddChapter = useCallback(async () => {
+    try {
+      await flushPendingEdits();
+      const ws = await api.addChapter("");
+      applyWorkspace(ws, false);
+      setView("editor");
+      showToast(`Added ${ws.activeChapter?.title ?? "chapter"}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [applyWorkspace, flushPendingEdits, showToast]);
+
+  const handleRenameChapter = useCallback(
+    async (index: number, title: string) => {
+      try {
+        const ws = await api.renameChapter(index, title);
+        applyWorkspace(ws, false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, showToast],
+  );
+
+  const handleDeleteChapter = useCallback(
+    async (index: number) => {
+      const deletedTitle = workspace.chapters[index]?.title ?? `Chapter ${index + 1}`;
+      try {
+        await flushPendingEdits();
+        const ws = await api.deleteChapter(index);
+        applyWorkspace(ws, false);
+        showToast(`Deleted "${deletedTitle}"`, "warning", {
+          undoLabel: "Undo",
+          durationMs: 7500,
+          onUndo: () => {
+            void api
+              .restoreDeletedChapter()
+              .then((res) => {
+                applyWorkspace(res.workspace, false);
+                showToast(`Restored "${res.title}"`, "success");
+              })
+              .catch((err) => {
+                showToast(err instanceof Error ? err.message : String(err), "danger");
+              });
+          },
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, flushPendingEdits, showToast, workspace.chapters],
+  );
+
+  const handleReorderChapter = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      try {
+        const ws = await api.reorderChapter(fromIndex, toIndex);
+        applyWorkspace(ws, false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, showToast],
+  );
+
+  const handleDuplicateChapter = useCallback(
+    async (index: number) => {
+      try {
+        await flushPendingEdits();
+        const ws = await api.duplicateChapter(index);
+        applyWorkspace(ws, false);
+        showToast(`Duplicated "${ws.activeChapter?.title ?? "chapter"}"`, "success");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, flushPendingEdits, showToast],
+  );
+
+  const handleCopyAo3Html = useCallback(async () => {
+    try {
+      const sanitized = await api.exportAo3Html(activeHtml);
+      await copyToClipboard(sanitized);
+      showToast("Copied sanitized AO3 HTML to clipboard", "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [activeHtml, showToast]);
+
+  const copyAo3MenuItems: PopoverMenuItem[] = useMemo(
+    () => [
+      {
+        id: "copy-raw-html",
+        label: "Copy Raw Chapter HTML",
+        icon: "code",
+        onSelect: () => {
+          void copyToClipboard(activeHtml).then(() =>
+            showToast("Copied raw chapter HTML", "success"),
+          );
+        },
+      },
+      {
+        id: "copy-workskin",
+        label: "Copy Work Skin CSS",
+        icon: "brush",
+        onSelect: () => {
+          void copyToClipboard(activeCss).then(() =>
+            showToast("Copied Work Skin CSS", "success"),
+          );
+        },
+      },
+      {
+        id: "format-chapter-html",
+        label: "Format & Sanitize HTML",
+        icon: "auto_fix_high",
+        onSelect: () => {
+          void api.formatHtml(activeHtml).then((formatted) => {
+            handleChapterHtmlChange(formatted);
+            showToast("Formatted chapter HTML", "success");
+          });
+        },
+      },
+      {
+        id: "insert-image-embed",
+        label: "Insert Image Embed...",
+        icon: "image",
+        dividerBefore: true,
+        onSelect: () => setActiveModal("image-embed"),
+      },
+    ],
+    [activeCss, activeHtml, handleChapterHtmlChange, showToast],
+  );
+
+  const handleCopyMcpEndpoint = useCallback(async () => {
+    try {
+      await copyToClipboard(mcpStatus.endpoint);
+      showToast(`Copied ${mcpStatus.endpoint}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [mcpStatus.endpoint, showToast]);
+
+  const handleToggleMcp = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const next = await api.setMcpEnabled(enabled);
+        setMcpStatus(next);
+        showToast(
+          next.running
+            ? `MCP server listening on ${next.endpoint}`
+            : "Embedded MCP server stopped",
+          "info",
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [showToast],
+  );
+
+  const handleInstallMcpConfigs = useCallback(async () => {
+    try {
+      const res = await api.installMcpAgentConfigs();
+      if (res.errors.length > 0) {
+        showToast(`Installed ${res.updatedConfigs.length} configs with ${res.errors.length} warnings`, "warning");
+      } else {
+        showToast(`Installed MCP config into ${res.updatedConfigs.length} agent tools`, "success");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    }
+  }, [showToast]);
+
+  const handleUpdateSettings = useCallback(
+    async (nextSettings: AppSettingsDto) => {
+      try {
+        const next = await api.updateAppSettings(nextSettings);
+        setThemeState(next);
+        applyDocumentTheme(next, themePref);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [showToast, themePref],
+  );
+
+  const handleSidebarDestination = useCallback(
+    (dest: WorkspaceDestination) => {
+      if (dest === "chapters") setView("editor");
+      else if (dest === "lore") setView("lore");
+      else if (dest === "snapshots") setActiveModal("snapshots");
+      else if (dest === "plugins") {
+        setPluginsTab("installed");
+        setView("plugins");
+      } else if (dest === "settings") setView("settings");
+    },
+    [],
+  );
+
+  // Disable native WebKitGTK Inspect Element context menu globally and serve Material 3 menu on native inputs
+  useEffect(() => {
+    const handleGlobalContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      const target = event.target;
+      if (
+        (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
+        !target.disabled
+      ) {
+        setInputContextMenu({
+          open: true,
+          x: event.clientX,
+          y: event.clientY,
+          target,
+        });
+      } else {
+        setInputContextMenu((prev) => (prev.open ? { ...prev, open: false } : prev));
+      }
+    };
+
+    window.addEventListener("contextmenu", handleGlobalContextMenu);
+    return () => window.removeEventListener("contextmenu", handleGlobalContextMenu);
+  }, []);
+
+  // Global keyboard shortcuts (also suppresses F12 / Ctrl+Shift+I DevTools shortcuts)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "F12" ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "i")
+      ) {
+        e.preventDefault();
+        return;
+      }
+
+      if (e.key === "F1") {
+        e.preventDefault();
+        setActiveModal("help");
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "n") {
+        e.preventDefault();
+        void handleNewProject();
+      } else if (key === "o") {
+        e.preventDefault();
+        void handleOpenProject();
+      } else if (key === "s") {
+        e.preventDefault();
+        void handleSaveProject(e.shiftKey);
+      } else if (key === "p") {
+        e.preventDefault();
+        if (workspace.hasProject) setShowPreview((p) => !p);
+      } else if (key === ",") {
+        e.preventDefault();
+        setView("settings");
+      } else if (key === "1" && workspace.hasProject) {
+        e.preventDefault();
+        setView("editor");
+        setEditorMode("rich");
+      } else if (key === "2" && workspace.hasProject) {
+        e.preventDefault();
+        setView("editor");
+        setEditorMode("html");
+      } else if (key === "3" && workspace.hasProject) {
+        e.preventDefault();
+        setView("editor");
+        setEditorMode("css");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleNewProject, handleOpenProject, handleSaveProject, workspace.hasProject]);
+
+  const activeSidebarDest: WorkspaceDestination =
+    view === "lore"
+      ? "lore"
+      : view === "plugins"
+        ? "plugins"
+        : view === "settings"
+          ? "settings"
+          : "chapters";
+
+  const titlebarBackLabel =
+    view === "settings" || view === "plugins" || view === "lore"
+      ? workspace.hasProject
+        ? "Back to Editor"
+        : "Back to Welcome"
+      : undefined;
+
+  const activePluginCount = useMemo(
+    () => plugins.filter((p) => p.enabled && !p.quarantined).length,
+    [plugins],
+  );
+
+  const surfaceThemeAttr =
+    themeState.tokens.themeAttribute === "paper-light" ? "paper-light" : themeState.tokens.themeAttribute;
+
+  return (
+    <div className={`app-shell${windowFocused ? "" : " is-unfocused"}`}>
+      <EdgeResizeHandles />
+
+      <Titlebar
+        projectTitle={workspace.metadata?.title}
+        chapterTitle={
+          view === "welcome"
+            ? "Welcome"
+            : view === "settings"
+              ? "Settings & Preferences"
+              : view === "plugins"
+                ? "Plugins & Marketplace"
+                : view === "lore"
+                  ? "Lore & Notes"
+                  : workspace.activeChapter?.title
+        }
+        hasProject={workspace.hasProject}
+        isDirty={Boolean(workspace.metadata?.dirty)}
+        isSaving={saveStatus === "saving"}
+        isDarkMode={themeState.isDarkMode}
+        activeThemePreference={themePref}
+        materialYouAccentHex={themeState.materialYouAccentHex}
+        previewOpen={showPreview}
+        diagnosticErrors={diagnosticCounts.errors}
+        diagnosticWarnings={diagnosticCounts.warnings}
+        diagnosticsOpen={diagnosticsExpanded}
+        backLabel={titlebarBackLabel}
+        onBack={
+          titlebarBackLabel
+            ? () => setView(workspace.hasProject ? "editor" : "welcome")
+            : undefined
+        }
+        onProjectSwitcherClick={() => {
+          if (workspace.hasProject) setActiveModal("properties");
+        }}
+        onSaveProject={() => void handleSaveProject(false)}
+        onTogglePreview={() => setShowPreview((p) => !p)}
+        onCopyAo3Html={() => void handleCopyAo3Html()}
+        copyAo3MenuItems={copyAo3MenuItems}
+        onToggleDiagnostics={() => setDiagnosticsExpanded((v) => !v)}
+        onSelectThemePreference={(pref) => void handleSelectThemePreference(pref)}
+        onNewProject={() => void handleNewProject()}
+        onOpenProject={() => void handleOpenProject()}
+        onSaveAs={() => void handleSaveProject(true)}
+        onOpenProperties={() => setActiveModal("properties")}
+        onOpenAo3Import={() => setActiveModal("ao3-import")}
+        onOpenLore={() => setView("lore")}
+        onOpenTaskManager={() => setActiveModal("task-manager")}
+        onOpenMarketplace={() => {
+          setPluginsTab("marketplace");
+          setView("plugins");
+        }}
+        onOpenSettings={() => setView("settings")}
+        onOpenHelp={() => setActiveModal("help")}
+        onReturnToWelcome={() => void handleReturnToWelcome()}
+      />
+
+      <main className="app-main">
+        {view === "welcome" && (
+          <WelcomeScreen
+            recentProjects={workspace.recentProjects}
+            isLoading={workspaceLoading}
+            errorMessage={workspaceError}
+            onRetryRecent={() => void bootstrapApp()}
+            onNewProject={() => void handleNewProject()}
+            onOpenProject={() => void handleOpenProject()}
+            onOpenRecent={(path) => void handleOpenRecent(path)}
+            onImportAo3={() => setActiveModal("ao3-import")}
+            onOpenSettings={() => setView("settings")}
+            onOpenPlugins={() => {
+              setPluginsTab("installed");
+              setView("plugins");
+            }}
+            onOpenMarketplace={() => {
+              setPluginsTab("marketplace");
+              setView("plugins");
+            }}
+            onOpenHelp={() => setActiveModal("help")}
+          />
+        )}
+
+        {view === "editor" && workspace.hasProject && (
+          <div className="workspace-layout" style={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
+            <WorkspaceSidebar
+              collapsed={sidebarCollapsed}
+              onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+              activeDestination={activeSidebarDest}
+              onSelectDestination={handleSidebarDestination}
+              chapters={workspace.chapters}
+              activeChapterIndex={workspace.activeChapterIndex}
+              loadingChapters={workspaceLoading}
+              snapshotCount={snapshotCount}
+              pluginCount={plugins.length}
+              onSelectChapter={(idx) => void handleSelectChapter(idx)}
+              onAddChapter={() => void handleAddChapter()}
+              onRenameChapter={(idx, title) => void handleRenameChapter(idx, title)}
+              onDeleteChapter={(idx) => void handleDeleteChapter(idx)}
+              onDuplicateChapter={(idx) => void handleDuplicateChapter(idx)}
+              onReorderChapter={(from, to) => void handleReorderChapter(from, to)}
+            />
+
+            <EditorWorkspace
+              chapterId={workspace.activeChapter?.id ?? "empty-chapter"}
+              chapterTitle={workspace.activeChapter?.title ?? "Untitled Chapter"}
+              chapterHtml={activeHtml}
+              workSkinCss={activeCss}
+              activeMode={editorMode}
+              showPreview={showPreview}
+              diagnostics={htmlDiagnostics}
+              cssDiagnostics={cssDiagnostics}
+              diagnosticsSummary={diagnosticsSummary}
+              diagnosticsExpanded={diagnosticsExpanded}
+              proseFont={themeState.settings.proseFont}
+              codeFont={themeState.settings.codeFont}
+              proseFontSize={themeState.settings.proseFontSize}
+              appTheme={surfaceThemeAttr}
+              contextMenuStyle={themeState.settings.contextMenuStyle}
+              onChangeMenuStyle={(style: ContextMenuStyle) => {
+                void handleUpdateSettings({
+                  ...themeState.settings,
+                  contextMenuStyle: style,
+                });
+              }}
+              onModeChange={setEditorMode}
+              onChapterHtmlChange={handleChapterHtmlChange}
+              onWorkSkinCssChange={handleWorkSkinCssChange}
+              onCursorChange={(line, col) => setCursorPos({ line, col })}
+              onToggleDiagnosticsExpanded={() => setDiagnosticsExpanded((v) => !v)}
+              onGenerateImageEmbed={(url, alt, width, height) =>
+                api.generateImageEmbedHtml(url, alt, width, height)
+              }
+              onFormatHtml={() => {
+                void api.formatHtml(activeHtml).then((formatted) => {
+                  handleChapterHtmlChange(formatted);
+                  showToast("Formatted chapter HTML", "success");
+                });
+              }}
+            />
+          </div>
+        )}
+
+        {view === "settings" && (
+          <SettingsScreen
+            themeState={themeState}
+            mcpStatus={mcpStatus}
+            hasActiveProject={workspace.hasProject}
+            onBackToEditor={() => setView(workspace.hasProject ? "editor" : "welcome")}
+            onSetTheme={(theme) => {
+              const mapped: ThemePreference =
+                theme === "light" || theme === "paper-light"
+                  ? "paper-light"
+                  : theme === "darker"
+                    ? "darker"
+                    : theme === "system"
+                      ? "system"
+                      : "reversi";
+              void handleSelectThemePreference(mapped);
+            }}
+            onSetSkinFlavor={(flavor) => {
+              void api.setSkinFlavor(flavor).then((next) => {
+                const pref = derivePreferenceFromTheme(next);
+                setThemeState(next);
+                setThemePref(pref);
+                applyDocumentTheme(next, pref);
+              });
+            }}
+            onUpdateSettings={(next) => void handleUpdateSettings(next)}
+            onResetDefaults={() => {
+              void api.resetAppSettings().then((next) => {
+                setThemeState(next);
+                setThemePref("reversi");
+                applyDocumentTheme(next, "reversi");
+                showToast("Settings reset to defaults", "info");
+              });
+            }}
+            onRescanWallpaper={() => {
+              void api.rescanWallpaperColor().then((next) => {
+                setThemeState(next);
+                applyDocumentTheme(next, themePref);
+                showToast(`Extracted palette: ${next.wallpaperName}`, "success");
+              });
+            }}
+            onToggleMcp={(enabled) => void handleToggleMcp(enabled)}
+            onInstallMcpConfigs={() => void handleInstallMcpConfigs()}
+            onCopyMcpEndpoint={() => void handleCopyMcpEndpoint()}
+            onOpenPlugins={() => {
+              setPluginsTab("installed");
+              setView("plugins");
+            }}
+            onOpenMarketplace={() => {
+              setPluginsTab("marketplace");
+              setView("plugins");
+            }}
+          />
+        )}
+
+        {view === "plugins" && (
+          <PluginsScreen
+            initialTab={pluginsTab}
+            onBack={() => setView(workspace.hasProject ? "editor" : "welcome")}
+            onPluginsChanged={setPlugins}
+            onWorkspaceUpdated={() => {
+              void api.getWorkspaceState().then((ws) => applyWorkspace(ws, false));
+            }}
+            onNotify={(msg, tone) => showToast(msg, tone ?? "info")}
+            onOpenPluginWindow={(win) => {
+              setActivePluginWindow(win);
+              setActiveModal("plugin-window");
+            }}
+          />
+        )}
+
+        {view === "lore" && (
+          <LoreScreen
+            hasProject={workspace.hasProject}
+            projectTitle={workspace.metadata?.title}
+            onBack={() => setView(workspace.hasProject ? "editor" : "welcome")}
+            onWorkspaceDirty={() => {
+              void api.getWorkspaceState().then((ws) => applyWorkspace(ws, false));
+            }}
+          />
+        )}
+      </main>
+
+      <StatusBar
+        chapterWords={workspace.activeChapter?.wordCount ?? 0}
+        totalWords={workspace.metadata?.totalWords ?? 0}
+        saveStatus={workspace.hasProject ? saveStatus : "saved"}
+        saveStatusDetail={saveErrorDetail}
+        cursorLine={cursorPos.line}
+        cursorCol={cursorPos.col}
+        activePluginCount={activePluginCount}
+        mcpStatus={mcpStatus}
+        onCopyMcpEndpoint={() => void handleCopyMcpEndpoint()}
+        onToggleMcpServer={(enabled) => void handleToggleMcp(enabled)}
+        onOpenMcpSettings={() => setView("settings")}
+        onOpenPlugins={() => {
+          setPluginsTab("installed");
+          setView("plugins");
+        }}
+      />
+
+      {/* Modals */}
+      <ProjectPropertiesModal
+        open={activeModal === "properties"}
+        onClose={() => setActiveModal("none")}
+        metadata={workspace.metadata}
+        onSave={async (updated: Partial<ProjectMetadataDto>) => {
+          const ws = await api.updateProjectMetadata(updated);
+          applyWorkspace(ws, false);
+          showToast("Updated project metadata", "success");
+        }}
+      />
+
+      <SnapshotsModal
+        open={activeModal === "snapshots"}
+        onClose={() => setActiveModal("none")}
+        hasProject={workspace.hasProject}
+        onSnapshotCreated={() => {
+          setSnapshotCount((c) => c + 1);
+          showToast("Saved revision snapshot", "success");
+        }}
+      />
+
+      <TaskManagerModal
+        open={activeModal === "task-manager"}
+        onClose={() => setActiveModal("none")}
+      />
+
+      <ImageEmbedModal
+        open={activeModal === "image-embed"}
+        onClose={() => setActiveModal("none")}
+        canInsert={workspace.hasProject && Boolean(workspace.activeChapter)}
+        onInsertHtml={(imgTag) => {
+          if (!workspace.activeChapter) return;
+          handleChapterHtmlChange(`${activeHtml}\n<p>${imgTag}</p>`);
+          showToast("Inserted image embed into chapter", "success");
+        }}
+      />
+
+      <Ao3ImportModal
+        open={activeModal === "ao3-import"}
+        onClose={() => setActiveModal("none")}
+        onImported={(ws) => {
+          applyWorkspace(ws, true);
+          showToast(`Imported "${ws.metadata?.title ?? "AO3 Work"}"`, "success");
+        }}
+      />
+
+      <HelpAboutModal
+        open={activeModal === "help" || activeModal === "about"}
+        mode={activeModal === "about" ? "about" : "help"}
+        onModeChange={(nextMode) => setActiveModal(nextMode)}
+        onClose={() => setActiveModal("none")}
+      />
+
+      <PluginWindowModal
+        open={activeModal === "plugin-window"}
+        windowData={activePluginWindow}
+        onClose={() => setActiveModal("none")}
+        onWindowUpdate={setActivePluginWindow}
+        onExecutionResult={(res) => {
+          if (res.workspaceModified) {
+            void api.getWorkspaceState().then((ws) => applyWorkspace(ws, false));
+          }
+        }}
+        onNotify={(msg, tone) => showToast(msg, tone ?? "info")}
+      />
+
+      <UndoToast
+        visible={toast.visible}
+        message={toast.message}
+        tone={toast.tone}
+        undoLabel={toast.undoLabel}
+        onUndo={toast.onUndo}
+        onDismiss={dismissToast}
+      />
+
+      <ContextMenu
+        open={inputContextMenu.open}
+        x={inputContextMenu.x}
+        y={inputContextMenu.y}
+        onClose={() => setInputContextMenu((prev) => ({ ...prev, open: false }))}
+        restoreFocusTo={inputContextMenu.target}
+        ariaLabel="Text field actions"
+        items={((): ContextMenuItem[] => {
+          const el = inputContextMenu.target;
+          if (!el) return [];
+          const start = el.selectionStart ?? 0;
+          const end = el.selectionEnd ?? 0;
+          const hasSelection = end > start;
+          const isReadOnly = el.readOnly;
+          const selected = hasSelection ? el.value.slice(start, end) : "";
+          const activeMenuStyle = themeState.settings.contextMenuStyle || "material-expressive";
+
+          const replaceInputRange = (nextInsert: string) => {
+            if (isReadOnly) return;
+            el.focus();
+            el.setRangeText(nextInsert, start, end, "end");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          };
+
+          return [
+            {
+              id: "input-cut",
+              label: "Cut",
+              icon: "content_cut",
+              shortcut: "Ctrl+X",
+              disabled: !hasSelection || isReadOnly,
+              onSelect: () => {
+                if (selected) void copyToClipboard(selected);
+                replaceInputRange("");
+              },
+            },
+            {
+              id: "input-copy",
+              label: "Copy",
+              icon: "content_copy",
+              shortcut: "Ctrl+C",
+              disabled: !hasSelection,
+              onSelect: () => {
+                if (selected) void copyToClipboard(selected);
+              },
+            },
+            {
+              id: "input-paste",
+              label: "Paste",
+              icon: "content_paste",
+              shortcut: "Ctrl+V",
+              disabled: isReadOnly,
+              onSelect: () => {
+                void readFromClipboard().then((txt) => {
+                  if (txt) replaceInputRange(txt);
+                });
+              },
+            },
+            {
+              id: "input-delete",
+              label: "Delete",
+              icon: "backspace",
+              disabled: !hasSelection || isReadOnly,
+              onSelect: () => replaceInputRange(""),
+            },
+            { type: "divider", id: "input-ctx-div-1" },
+            {
+              id: "input-select-all",
+              label: "Select All",
+              icon: "select_all",
+              shortcut: "Ctrl+A",
+              onSelect: () => {
+                el.focus();
+                el.select();
+              },
+            },
+            { type: "divider", id: "input-ctx-div-2" },
+            {
+              type: "submenu",
+              id: "input-menu-style",
+              label: "Menu Style",
+              icon: "palette",
+              children: [
+                {
+                  id: "input-style-expressive",
+                  label: "Material 3 Expressive",
+                  icon: "auto_awesome_mosaic",
+                  checked: activeMenuStyle === "material-expressive",
+                  onSelect: () =>
+                    void handleUpdateSettings({
+                      ...themeState.settings,
+                      contextMenuStyle: "material-expressive",
+                    }),
+                },
+                {
+                  id: "input-style-compact",
+                  label: "Material 3 Compact",
+                  icon: "density_small",
+                  checked: activeMenuStyle === "material-compact",
+                  onSelect: () =>
+                    void handleUpdateSettings({
+                      ...themeState.settings,
+                      contextMenuStyle: "material-compact",
+                    }),
+                },
+                {
+                  id: "input-style-tonal",
+                  label: "Material 3 Tonal",
+                  icon: "contrast",
+                  checked: activeMenuStyle === "material-tonal",
+                  onSelect: () =>
+                    void handleUpdateSettings({
+                      ...themeState.settings,
+                      contextMenuStyle: "material-tonal",
+                    }),
+                },
+              ],
+            },
+          ];
+        })()}
+      />
+    </div>
+  );
+}

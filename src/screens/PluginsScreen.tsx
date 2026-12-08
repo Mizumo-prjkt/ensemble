@@ -1,0 +1,1258 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
+import { api, openPluginFileDialog } from "../lib/tauri";
+import type {
+  PluginExecutionResultDto,
+  PluginInfoDto,
+  PluginInstallProgressEvent,
+  PluginPermissionScopeDto,
+  PluginWindowDescriptorDto,
+  SamplePluginCatalogItemDto,
+} from "../types/ipc";
+import { PluginWindowModal } from "../components/plugins/PluginWindowModal";
+import { Button } from "../components/ui/Button";
+import { ContextualPillPopover } from "../components/ui/ContextualPillPopover";
+import { Icon } from "../components/ui/Icon";
+import { M3LoadingIndicator } from "../components/ui/M3LoadingIndicator";
+import { M3ProgressBar } from "../components/ui/M3ProgressBar";
+import { EmptyStateCard, ErrorStateCard, LoadingStateCard } from "../components/ui/StateCards";
+import { SplitPillButton } from "../components/ui/SplitPillButton";
+import { SwitchControl } from "../components/ui/SwitchControl";
+import "../styles/plugins.css";
+
+export type PluginsScreenTab = "marketplace" | "installed" | "security";
+
+type CategoryFilter = "All Plugins" | "Formatting" | "AO3 Export" | "Lore & Notes" | "Work Skins";
+
+const CATEGORY_FILTERS: CategoryFilter[] = [
+  "All Plugins",
+  "Formatting",
+  "AO3 Export",
+  "Lore & Notes",
+  "Work Skins",
+];
+
+const DEFAULT_REPO_URL = "https://plugins.ensemble-ao3.org";
+
+export interface PluginsScreenProps {
+  onBack?: () => void;
+  initialTab?: PluginsScreenTab;
+  onPluginsChanged?: (plugins: PluginInfoDto[]) => void;
+  onWorkspaceUpdated?: () => void;
+  onNotify?: (message: string, tone?: "info" | "success" | "warning" | "danger") => void;
+  onOpenPluginWindow?: (windowData: PluginWindowDescriptorDto) => void;
+}
+
+interface InstallProgressState {
+  percent: number;
+  stage: string;
+}
+
+function getScopeIcon(kind: PluginPermissionScopeDto["kind"]): string {
+  switch (kind) {
+    case "chapter":
+      return "description";
+    case "network":
+      return "public";
+    case "ui":
+      return "web_asset";
+    case "sandbox":
+    default:
+      return "shield_lock";
+  }
+}
+
+function formatMemoryBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 KB";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function validateHttpsRepoUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Repository URL cannot be empty.";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") {
+      return "Repository URL must use https:// for sandbox integrity.";
+    }
+    if (!parsed.hostname) {
+      return "Enter a valid HTTPS host name.";
+    }
+    return null;
+  } catch {
+    return "Enter a valid URL starting with https://.";
+  }
+}
+
+export function PluginsScreen({
+  onBack,
+  initialTab = "marketplace",
+  onPluginsChanged,
+  onWorkspaceUpdated,
+  onNotify,
+  onOpenPluginWindow,
+}: PluginsScreenProps) {
+  const searchInputId = useId();
+  const repoInputId = useId();
+  const tablistId = useId();
+  const repoInputRef = useRef<HTMLInputElement>(null);
+
+  const [activeTab, setActiveTab] = useState<PluginsScreenTab>(initialTab);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("All Plugins");
+
+  const [plugins, setPlugins] = useState<PluginInfoDto[]>([]);
+  const [catalog, setCatalog] = useState<SamplePluginCatalogItemDto[]>([]);
+  const [repoUrl, setRepoUrl] = useState(DEFAULT_REPO_URL);
+  const [repoInput, setRepoInput] = useState(DEFAULT_REPO_URL);
+  const [repoError, setRepoError] = useState<string | null>(null);
+  const [repoSavedMsg, setRepoSavedMsg] = useState<string | null>(null);
+  const [savingRepo, setSavingRepo] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionBanner, setActionBanner] = useState<{
+    tone: "info" | "success" | "warning" | "danger";
+    text: string;
+  } | null>(null);
+
+  const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressState>>({});
+  const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
+  const [localWindow, setLocalWindow] = useState<PluginWindowDescriptorDto | null>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  const notify = useCallback(
+    (message: string, tone: "info" | "success" | "warning" | "danger" = "info") => {
+      setActionBanner({ tone, text: message });
+      onNotify?.(message, tone);
+    },
+    [onNotify],
+  );
+
+  const loadData = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) {
+        setSyncing(true);
+      } else {
+        setLoading(true);
+      }
+      setLoadError(null);
+
+      try {
+        const [installedList, sampleList, currentRepoUrl] = await Promise.all([
+          api.listInstalledPlugins(),
+          api.listSamplePluginCatalog(),
+          api.getMarketplaceRepoUrl(),
+        ]);
+        setPlugins(installedList);
+        setCatalog(sampleList);
+        setRepoUrl(currentRepoUrl);
+        setRepoInput(currentRepoUrl);
+        onPluginsChanged?.(installedList);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setLoadError(message || "Failed to load plugin catalog and sandbox state.");
+      } finally {
+        setLoading(false);
+        setSyncing(false);
+      }
+    },
+    [onPluginsChanged],
+  );
+
+  useEffect(() => {
+    void loadData(false);
+  }, [loadData]);
+
+  const installedById = useMemo(() => {
+    const map = new Map<string, PluginInfoDto>();
+    for (const p of plugins) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [plugins]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredCatalog = useMemo(() => {
+    return catalog.filter((item) => {
+      if (categoryFilter !== "All Plugins" && item.category !== categoryFilter) {
+        return false;
+      }
+      if (!normalizedQuery) return true;
+      const haystack = `${item.name} ${item.author} ${item.description} ${item.category} ${item.scopes
+        .map((s) => s.label)
+        .join(" ")}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [catalog, categoryFilter, normalizedQuery]);
+
+  const filteredInstalled = useMemo(() => {
+    if (!normalizedQuery) return plugins;
+    return plugins.filter((plugin) => {
+      const haystack = `${plugin.name} ${plugin.author} ${plugin.description} ${plugin.filePath} ${plugin.scopes
+        .map((s) => s.label)
+        .join(" ")}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [plugins, normalizedQuery]);
+
+  const quarantinedPlugins = useMemo(
+    () => plugins.filter((p) => p.quarantined),
+    [plugins],
+  );
+
+  const allowedHttpsDomains = useMemo(() => {
+    const domainMap = new Map<string, string[]>();
+    for (const plugin of plugins) {
+      for (const domain of plugin.allowedDomains) {
+        const existing = domainMap.get(domain) ?? [];
+        existing.push(plugin.name);
+        domainMap.set(domain, existing);
+      }
+    }
+    return Array.from(domainMap.entries()).map(([domain, pluginNames]) => ({
+      domain,
+      pluginNames,
+    }));
+  }, [plugins]);
+
+  const activeInstallCount = Object.keys(installingMap).length;
+  const quarantinedCount = quarantinedPlugins.length;
+
+  const handleInstallLocal = async () => {
+    try {
+      const filePath = await openPluginFileDialog();
+      if (!filePath) {
+        return;
+      }
+      setSyncing(true);
+      const updated = await api.installLocalPlugin(filePath);
+      setPlugins(updated);
+      onPluginsChanged?.(updated);
+      const refreshedCatalog = await api.listSamplePluginCatalog();
+      setCatalog(refreshedCatalog);
+      notify(`Installed local plugin from ${filePath}`, "success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Local plugin install failed: ${message}`, "danger");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleInstallSample = async (pluginId: string) => {
+    if (installingMap[pluginId]) return;
+
+    setInstallingMap((prev) => ({
+      ...prev,
+      [pluginId]: { percent: 12, stage: "Preparing sandbox package..." },
+    }));
+
+    try {
+      const updated = await api.installSamplePlugin(
+        pluginId,
+        (event: PluginInstallProgressEvent) => {
+          if (event.event === "started") {
+            setInstallingMap((prev) => ({
+              ...prev,
+              [event.data.pluginId]: {
+                percent: 18,
+                stage: `Loading ${event.data.name}...`,
+              },
+            }));
+          } else if (event.event === "progress") {
+            setInstallingMap((prev) => ({
+              ...prev,
+              [event.data.pluginId]: {
+                percent: event.data.percent,
+                stage: event.data.stage,
+              },
+            }));
+          } else if (event.event === "completed") {
+            setInstallingMap((prev) => {
+              const next = { ...prev };
+              delete next[event.data.pluginId];
+              return next;
+            });
+          }
+        },
+      );
+
+      setPlugins(updated);
+      onPluginsChanged?.(updated);
+      const refreshedCatalog = await api.listSamplePluginCatalog();
+      setCatalog(refreshedCatalog);
+      const installedItem = refreshedCatalog.find((c) => c.id === pluginId);
+      notify(`Installed ${installedItem?.name ?? pluginId} into AST sandbox`, "success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Install failed: ${message}`, "danger");
+    } finally {
+      setInstallingMap((prev) => {
+        const next = { ...prev };
+        delete next[pluginId];
+        return next;
+      });
+    }
+  };
+
+  const handleToggleEnabled = async (pluginId: string, enabled: boolean) => {
+    setBusyPluginId(pluginId);
+    try {
+      const updated = await api.togglePluginEnabled(pluginId, enabled);
+      setPlugins(updated);
+      onPluginsChanged?.(updated);
+      const target = updated.find((p) => p.id === pluginId);
+      notify(
+        `${target?.name ?? pluginId} ${enabled ? "enabled" : "disabled"}.`,
+        "info",
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Failed to toggle plugin: ${message}`, "danger");
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleUninstall = async (pluginId: string, pluginName: string) => {
+    setBusyPluginId(pluginId);
+    try {
+      const updated = await api.uninstallPlugin(pluginId);
+      setPlugins(updated);
+      onPluginsChanged?.(updated);
+      const refreshedCatalog = await api.listSamplePluginCatalog();
+      setCatalog(refreshedCatalog);
+      if (localWindow?.pluginId === pluginId) {
+        setLocalWindow(null);
+      }
+      notify(`Uninstalled ${pluginName}.`, "info");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Uninstall failed: ${message}`, "danger");
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleExecutionResult = useCallback(
+    (result: PluginExecutionResultDto) => {
+      if (result.workspaceModified) {
+        onWorkspaceUpdated?.();
+      }
+      if (result.quarantines.length > 0) {
+        const first = result.quarantines[0];
+        notify(
+          `${first.pluginName} was quarantined: ${first.reason} (${first.targetUrl})`,
+          "danger",
+        );
+        void loadData(true);
+      } else if (result.errors.length > 0) {
+        notify(result.errors.join(" "), "danger");
+      } else if (result.toastMessage) {
+        notify(result.toastMessage, "success");
+      } else if (result.statusMessage) {
+        notify(result.statusMessage, "info");
+      }
+
+      if (result.openWindow) {
+        if (onOpenPluginWindow) {
+          onOpenPluginWindow(result.openWindow);
+        } else {
+          setLocalWindow(result.openWindow);
+        }
+      }
+    },
+    [loadData, notify, onOpenPluginWindow, onWorkspaceUpdated],
+  );
+
+  const handleRunAction = async (plugin: PluginInfoDto, funcName: string) => {
+    setBusyPluginId(plugin.id);
+    try {
+      const result = await api.runPluginAction(plugin.id, funcName);
+      handleExecutionResult(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Plugin execution error: ${message}`, "danger");
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleConfigureOrOpenUi = async (plugin: PluginInfoDto) => {
+    if (plugin.toolbarActions.length > 0) {
+      await handleRunAction(plugin, plugin.toolbarActions[0].funcName);
+      return;
+    }
+    setBusyPluginId(plugin.id);
+    try {
+      const existing = await api.getPluginWindow(plugin.id);
+      if (existing) {
+        if (onOpenPluginWindow) {
+          onOpenPluginWindow(existing);
+        } else {
+          setLocalWindow(existing);
+        }
+      } else {
+        setActiveTab("security");
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      notify(`Unable to open plugin UI: ${message}`, "warning");
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleOpenRepoConfig = () => {
+    setActiveTab("security");
+    requestAnimationFrame(() => {
+      repoInputRef.current?.focus();
+    });
+  };
+
+  const handleSaveRepoUrl = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setRepoError(null);
+    setRepoSavedMsg(null);
+
+    const validationError = validateHttpsRepoUrl(repoInput);
+    if (validationError) {
+      setRepoError(validationError);
+      return;
+    }
+
+    setSavingRepo(true);
+    try {
+      const saved = await api.setMarketplaceRepoUrl(repoInput.trim());
+      setRepoUrl(saved);
+      setRepoInput(saved);
+      setRepoSavedMsg("Marketplace repository URL saved.");
+      notify(`Updated marketplace repository URL to ${saved}`, "success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setRepoError(message);
+    } finally {
+      setSavingRepo(false);
+    }
+  };
+
+  const handleResetRepoUrl = async () => {
+    setRepoError(null);
+    setRepoSavedMsg(null);
+    setSavingRepo(true);
+    try {
+      const saved = await api.setMarketplaceRepoUrl(DEFAULT_REPO_URL);
+      setRepoUrl(saved);
+      setRepoInput(saved);
+      setRepoSavedMsg("Restored default Ensemble repository URL.");
+      notify("Restored default marketplace repository URL.", "info");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setRepoError(message);
+    } finally {
+      setSavingRepo(false);
+    }
+  };
+
+  const tabs: { id: PluginsScreenTab; label: string; icon: string }[] = [
+    { id: "marketplace", label: "Marketplace", icon: "storefront" },
+    { id: "installed", label: `Installed (${plugins.length})`, icon: "extension" },
+    { id: "security", label: "Security & Permissions", icon: "verified_user" },
+  ];
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setActiveTab(tabs[(idx + 1) % tabs.length].id);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setActiveTab(tabs[(idx - 1 + tabs.length) % tabs.length].id);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setActiveTab(tabs[0].id);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setActiveTab(tabs[tabs.length - 1].id);
+    }
+  };
+
+  return (
+    <section className="plugins-screen" aria-label="Plugins and Marketplace">
+      <header className="plugins-header">
+        <div className="plugins-header__top">
+          <div className="plugins-header__title-row">
+            {onBack && (
+              <Button
+                variant="text"
+                size="sm"
+                icon="arrow_back"
+                onClick={onBack}
+              >
+                Back
+              </Button>
+            )}
+            <div className="plugins-header__heading-group">
+              <h1 className="plugins-header__title">Plugins & Marketplace</h1>
+              <p className="plugins-header__subtitle">
+                Local-first .er script extensions executed inside the Rust AST sandbox
+              </p>
+            </div>
+          </div>
+
+          <div className="plugins-header__actions">
+            <ContextualPillPopover
+              icon={quarantinedCount > 0 ? "warning" : "verified_user"}
+              label={quarantinedCount > 0 ? `Quarantine (${quarantinedCount})` : "Sandbox Active"}
+              statusTone={quarantinedCount > 0 ? "warning" : "success"}
+              title="Plugin AST Sandbox"
+              statusText={
+                quarantinedCount > 0
+                  ? `${quarantinedCount} plugin quarantined for policy violation`
+                  : "AST interpreter enforced (#![forbid(unsafe_code)])"
+              }
+              statusSubtext={`Memory cap: 64 MB per plugin · Repo: ${repoUrl}`}
+              actions={[
+                {
+                  id: "sandbox-refresh",
+                  label: "Refresh Catalog & Plugins",
+                  icon: "refresh",
+                  onSelect: () => void loadData(true),
+                },
+                {
+                  id: "sandbox-security-tab",
+                  label: "Open Security & Permissions",
+                  icon: "shield",
+                  onSelect: () => setActiveTab("security"),
+                },
+                {
+                  id: "sandbox-repo",
+                  label: "Configure Repository URL",
+                  icon: "link",
+                  onSelect: handleOpenRepoConfig,
+                },
+              ]}
+            />
+
+            <SplitPillButton
+              label="Install Local .er"
+              icon="upload_file"
+              variant="primary"
+              size="md"
+              onPrimaryClick={() => void handleInstallLocal()}
+              items={[
+                {
+                  id: "install-local-er",
+                  label: "Choose Local .er File...",
+                  icon: "folder_open",
+                  onSelect: () => void handleInstallLocal(),
+                },
+                {
+                  id: "configure-repo-url",
+                  label: "Configure Marketplace Repo URL...",
+                  icon: "link",
+                  onSelect: handleOpenRepoConfig,
+                },
+                { type: "divider", id: "div-1" },
+                {
+                  id: "refresh-catalog",
+                  label: "Sync Catalog Index",
+                  icon: "refresh",
+                  onSelect: () => void loadData(true),
+                },
+              ]}
+              menuAriaLabel="Local plugin and repository options"
+              chevronAriaLabel="More install and repository options"
+            />
+          </div>
+        </div>
+
+        <div className="plugins-header__controls">
+          <div
+            id={tablistId}
+            className="plugins-tabs"
+            role="tablist"
+            aria-label="Plugin sections"
+          >
+            {tabs.map((tab, idx) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  id={`plugins-tab-${tab.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={`plugins-panel-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  className={`plugins-tab${selected ? " is-active" : ""}`}
+                  onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                >
+                  <Icon name={tab.icon} size={16} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="plugins-search">
+            <label htmlFor={searchInputId} className="sr-only">
+              Filter plugins
+            </label>
+            <Icon name="search" size={16} className="plugins-search__icon" />
+            <input
+              id={searchInputId}
+              type="search"
+              className="plugins-search__input"
+              placeholder="Filter plugins..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <Button
+                variant="icon"
+                size="sm"
+                icon="close"
+                aria-label="Clear plugin filter"
+                onClick={() => setSearchQuery("")}
+              />
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="plugins-scroll">
+        <div className="plugins-content">
+          <div className="plugins-security-banner" role="note" aria-label="Sandbox security guarantees">
+            <div className="plugins-security-banner__icon">
+              <Icon name="shield" size={20} />
+            </div>
+            <div className="plugins-security-banner__body">
+              <div className="plugins-security-banner__title">
+                Sandboxed Execution: <code>#![forbid(unsafe_code)]</code> AST Engine &amp; HTTPS Quarantine
+              </div>
+              <p className="plugins-security-banner__text">
+                Every <code>.er</code> plugin runs in <code>ensemble-plugin-engine</code> with a strict
+                64 MB memory cap, zero filesystem access outside isolated plugin storage, and automatic
+                HTTPS domain quarantine for unapproved network requests.
+              </p>
+            </div>
+          </div>
+
+          {actionBanner && (
+            <div
+              className={`plugins-inline-banner is-${actionBanner.tone}`}
+              role={actionBanner.tone === "danger" ? "alert" : "status"}
+            >
+              <Icon
+                name={
+                  actionBanner.tone === "danger"
+                    ? "error"
+                    : actionBanner.tone === "warning"
+                      ? "warning"
+                      : actionBanner.tone === "success"
+                        ? "check_circle"
+                        : "info"
+                }
+                size={16}
+              />
+              <span className="plugins-inline-banner__text">{actionBanner.text}</span>
+              <Button
+                variant="icon"
+                size="sm"
+                icon="close"
+                aria-label="Dismiss status message"
+                onClick={() => setActionBanner(null)}
+              />
+            </div>
+          )}
+
+          {loading ? (
+            <LoadingStateCard
+              title="Loading plugin catalog and sandbox status"
+              detail="Inspecting installed .er scripts and sample catalog descriptors..."
+            />
+          ) : loadError ? (
+            <ErrorStateCard
+              title="Could not load plugins"
+              cause={loadError}
+              retryLabel="Retry"
+              onRetry={() => void loadData(false)}
+            />
+          ) : (
+            <>
+              {activeTab === "marketplace" && (
+                <div
+                  id="plugins-panel-marketplace"
+                  role="tabpanel"
+                  aria-labelledby="plugins-tab-marketplace"
+                  className="plugins-panel"
+                >
+                  <div
+                    className="plugins-category-bar"
+                    role="group"
+                    aria-label="Plugin categories"
+                  >
+                    {CATEGORY_FILTERS.map((category) => {
+                      const active = categoryFilter === category;
+                      return (
+                        <button
+                          key={category}
+                          type="button"
+                          aria-pressed={active}
+                          className={`plugins-filter-chip${active ? " is-active" : ""}`}
+                          onClick={() => setCategoryFilter(category)}
+                        >
+                          {category}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {filteredCatalog.length === 0 ? (
+                    <EmptyStateCard
+                      icon="search_off"
+                      title="No matching sample plugins"
+                      description="No sample catalog plugins match your current category or search query."
+                      actionLabel="Reset Filters"
+                      actionIcon="filter_alt_off"
+                      onAction={() => {
+                        setCategoryFilter("All Plugins");
+                        setSearchQuery("");
+                      }}
+                    />
+                  ) : (
+                    <div className="plugins-catalog-grid">
+                      {filteredCatalog.map((item) => {
+                        const installedPlugin = installedById.get(item.id);
+                        const isInstalled = item.installed || Boolean(installedPlugin);
+                        const installProgress = installingMap[item.id];
+                        const isBusy = busyPluginId === item.id;
+
+                        return (
+                          <article key={item.id} className="plugin-card">
+                            <div className="plugin-card__header">
+                              <div className="plugin-card__title-wrap">
+                                <h2 className="plugin-card__name">{item.name}</h2>
+                                <div className="plugin-card__meta">
+                                  <span className="plugin-card__version">
+                                    v{item.version} · Sample Catalog
+                                  </span>
+                                  <span className="plugin-card__dot" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <span className="plugin-card__author">{item.author}</span>
+                                </div>
+                              </div>
+                              <span className="plugin-card__category">{item.category}</span>
+                            </div>
+
+                            <p className="plugin-card__description">{item.description}</p>
+
+                            <div className="plugin-card__scopes" aria-label="Capability scopes">
+                              {item.scopes.map((scope) => (
+                                <span
+                                  key={`${item.id}-${scope.label}`}
+                                  className={`plugin-scope-chip is-${scope.kind}`}
+                                >
+                                  <Icon name={getScopeIcon(scope.kind)} size={13} />
+                                  <span>{scope.label}</span>
+                                </span>
+                              ))}
+                            </div>
+
+                            <div className="plugin-card__footer">
+                              {installProgress ? (
+                                <div className="plugin-card__progress-wrap">
+                                  <M3ProgressBar
+                                    variant="linear"
+                                    styleMode="wavy"
+                                    value={installProgress.percent}
+                                    label={installProgress.stage}
+                                    showPercentage
+                                  />
+                                </div>
+                              ) : isInstalled ? (
+                                <>
+                                  <span className="plugin-installed-badge">
+                                    <Icon name="check_circle" size={14} filled />
+                                    <span>Installed</span>
+                                  </span>
+                                  <div className="plugin-card__footer-actions">
+                                    {installedPlugin && installedPlugin.toolbarActions.length > 0 ? (
+                                      <Button
+                                        variant="outlined"
+                                        size="sm"
+                                        icon="play_arrow"
+                                        disabled={
+                                          isBusy ||
+                                          !installedPlugin.enabled ||
+                                          installedPlugin.quarantined
+                                        }
+                                        onClick={() =>
+                                          void handleRunAction(
+                                            installedPlugin,
+                                            installedPlugin.toolbarActions[0].funcName,
+                                          )
+                                        }
+                                      >
+                                        Run
+                                      </Button>
+                                    ) : (
+                                      <Button
+                                        variant="outlined"
+                                        size="sm"
+                                        icon="tune"
+                                        disabled={isBusy}
+                                        onClick={() => setActiveTab("installed")}
+                                      >
+                                        Configure
+                                      </Button>
+                                    )}
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="plugin-card__filename">{item.filename}</span>
+                                  <SplitPillButton
+                                    label="Install"
+                                    icon="download"
+                                    variant="tonal"
+                                    size="sm"
+                                    align="right"
+                                    onPrimaryClick={() => void handleInstallSample(item.id)}
+                                    items={[
+                                      {
+                                        id: `${item.id}-install-sample`,
+                                        label: "Install Sample Plugin",
+                                        icon: "download",
+                                        onSelect: () => void handleInstallSample(item.id),
+                                      },
+                                      {
+                                        id: `${item.id}-review-security`,
+                                        label: "Review Sandbox Policy",
+                                        icon: "verified_user",
+                                        onSelect: () => setActiveTab("security"),
+                                      },
+                                    ]}
+                                    menuAriaLabel={`${item.name} install options`}
+                                    chevronAriaLabel={`More options for ${item.name}`}
+                                  />
+                                </>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeTab === "installed" && (
+                <div
+                  id="plugins-panel-installed"
+                  role="tabpanel"
+                  aria-labelledby="plugins-tab-installed"
+                  className="plugins-panel"
+                >
+                  {plugins.length === 0 ? (
+                    <EmptyStateCard
+                      icon="extension_off"
+                      title="No plugins installed"
+                      description="Install a built-in sample script from the Marketplace or load a local .er file inside Ensemble's AST sandbox."
+                      actionLabel="Browse Marketplace"
+                      actionIcon="storefront"
+                      onAction={() => setActiveTab("marketplace")}
+                      secondaryLabel="Install Local .er"
+                      onSecondary={() => void handleInstallLocal()}
+                    />
+                  ) : filteredInstalled.length === 0 ? (
+                    <EmptyStateCard
+                      icon="search_off"
+                      title="No installed plugins match your filter"
+                      description="Clear the search field to inspect all installed plugins."
+                      actionLabel="Clear Filter"
+                      actionIcon="close"
+                      onAction={() => setSearchQuery("")}
+                    />
+                  ) : (
+                    <div className="plugins-installed-list">
+                      {filteredInstalled.map((plugin) => {
+                        const isBusy = busyPluginId === plugin.id;
+                        return (
+                          <article key={plugin.id} className="installed-plugin-card">
+                            <div className="installed-plugin-card__main">
+                              <div className="installed-plugin-card__header">
+                                <div className="installed-plugin-card__identity">
+                                  <div className="installed-plugin-card__title-row">
+                                    <h2 className="installed-plugin-card__name">{plugin.name}</h2>
+                                    <span className="installed-plugin-card__version">
+                                      v{plugin.version}
+                                    </span>
+                                    {plugin.quarantined ? (
+                                      <span className="plugin-status-pill is-danger">
+                                        <Icon name="gpp_bad" size={13} />
+                                        <span>Quarantined</span>
+                                      </span>
+                                    ) : plugin.enabled ? (
+                                      <span className="plugin-status-pill is-success">
+                                        <Icon name="check_circle" size={13} />
+                                        <span>Active</span>
+                                      </span>
+                                    ) : (
+                                      <span className="plugin-status-pill is-muted">
+                                        <Icon name="pause_circle" size={13} />
+                                        <span>Disabled</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="installed-plugin-card__submeta">
+                                    <span>{plugin.author || "Unknown author"}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <code className="installed-plugin-card__path">
+                                      {plugin.filePath}
+                                    </code>
+                                  </div>
+                                </div>
+
+                                <SwitchControl
+                                  label={plugin.enabled ? "Enabled" : "Disabled"}
+                                  checked={plugin.enabled}
+                                  disabled={isBusy}
+                                  onChange={(checked) =>
+                                    void handleToggleEnabled(plugin.id, checked)
+                                  }
+                                />
+                              </div>
+
+                              <p className="installed-plugin-card__desc">{plugin.description}</p>
+
+                              {(plugin.quarantined || plugin.lastError) && (
+                                <div className="installed-plugin-card__alert" role="alert">
+                                  <Icon name="warning" size={16} />
+                                  <span>
+                                    {plugin.quarantined
+                                      ? plugin.quarantineReason ||
+                                        "Quarantined for violating sandbox security policy."
+                                      : plugin.lastError}
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="installed-plugin-card__telemetry">
+                                <span className="plugin-telemetry-chip">
+                                  <Icon name="memory" size={14} />
+                                  <span>Peak: {formatMemoryBytes(plugin.peakMemoryBytes)}</span>
+                                </span>
+                                <span className="plugin-telemetry-chip">
+                                  <Icon name="speed" size={14} />
+                                  <span>Last exec: {plugin.lastExecMs} ms</span>
+                                </span>
+                                <span className="plugin-telemetry-chip">
+                                  <Icon name="public" size={14} />
+                                  <span>
+                                    {plugin.allowedDomains.length > 0
+                                      ? `HTTPS: ${plugin.allowedDomains.join(", ")}`
+                                      : "Offline only"}
+                                  </span>
+                                </span>
+                                {plugin.scopes.map((scope) => (
+                                  <span
+                                    key={`${plugin.id}-inst-${scope.label}`}
+                                    className={`plugin-scope-chip is-${scope.kind}`}
+                                  >
+                                    <Icon name={getScopeIcon(scope.kind)} size={13} />
+                                    <span>{scope.label}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="installed-plugin-card__actions">
+                              {plugin.toolbarActions.map((act) => (
+                                <Button
+                                  key={`${plugin.id}-${act.funcName}`}
+                                  variant="tonal"
+                                  size="sm"
+                                  icon="play_arrow"
+                                  disabled={isBusy || !plugin.enabled || plugin.quarantined}
+                                  onClick={() => void handleRunAction(plugin, act.funcName)}
+                                >
+                                  {act.label || "Run"}
+                                </Button>
+                              ))}
+
+                              <Button
+                                variant="outlined"
+                                size="sm"
+                                icon="tune"
+                                disabled={isBusy || !plugin.enabled || plugin.quarantined}
+                                onClick={() => void handleConfigureOrOpenUi(plugin)}
+                              >
+                                {plugin.toolbarActions.length > 0 ? "Open UI" : "Configure"}
+                              </Button>
+
+                              <Button
+                                variant="outlined"
+                                size="sm"
+                                icon="delete"
+                                className="plugins-danger-btn"
+                                disabled={isBusy}
+                                onClick={() => void handleUninstall(plugin.id, plugin.name)}
+                              >
+                                Uninstall
+                              </Button>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeTab === "security" && (
+                <div
+                  id="plugins-panel-security"
+                  role="tabpanel"
+                  aria-labelledby="plugins-tab-security"
+                  className="plugins-panel plugins-security-grid"
+                >
+                  <section className="security-card">
+                    <div className="security-card__header">
+                      <Icon name="policy" size={18} />
+                      <h2 className="security-card__title">Active Plugin Permissions</h2>
+                    </div>
+                    {plugins.length === 0 ? (
+                      <EmptyStateCard
+                        compact
+                        icon="verified_user"
+                        title="No active plugin permissions"
+                        description="Install a plugin to inspect its declared scopes and runtime resource usage."
+                      />
+                    ) : (
+                      <ul className="security-perm-list">
+                        {plugins.map((plugin) => (
+                          <li key={`perm-${plugin.id}`} className="security-perm-item">
+                            <div className="security-perm-item__top">
+                              <span className="security-perm-item__name">{plugin.name}</span>
+                              <span className="security-perm-item__meta">
+                                Peak {formatMemoryBytes(plugin.peakMemoryBytes)} / 64 MB ·{" "}
+                                {plugin.enabled ? "Enabled" : "Disabled"}
+                              </span>
+                            </div>
+                            <div className="plugin-card__scopes">
+                              {plugin.scopes.map((scope) => (
+                                <span
+                                  key={`sec-${plugin.id}-${scope.label}`}
+                                  className={`plugin-scope-chip is-${scope.kind}`}
+                                >
+                                  <Icon name={getScopeIcon(scope.kind)} size={13} />
+                                  <span>{scope.label}</span>
+                                </span>
+                              ))}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+
+                  <section className="security-card">
+                    <div className="security-card__header">
+                      <Icon name="public" size={18} />
+                      <h2 className="security-card__title">Allowed HTTPS Domains</h2>
+                    </div>
+                    <p className="security-card__desc">
+                      Outbound network access is denied by default. Only HTTPS domains declared in an
+                      approved plugin manifest are permitted.
+                    </p>
+                    {allowedHttpsDomains.length === 0 ? (
+                      <div className="security-well">
+                        <Icon name="wifi_off" size={16} />
+                        <span>
+                          No installed plugins currently request outbound HTTPS access.
+                        </span>
+                      </div>
+                    ) : (
+                      <ul className="security-domain-list">
+                        {allowedHttpsDomains.map((entry) => (
+                          <li key={entry.domain} className="security-domain-item">
+                            <code className="security-domain-item__host">{entry.domain}</code>
+                            <span className="security-domain-item__plugins">
+                              Used by: {entry.pluginNames.join(", ")}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+
+                  <section className="security-card">
+                    <div className="security-card__header">
+                      <Icon name="gpp_maybe" size={18} />
+                      <h2 className="security-card__title">Quarantined Plugins</h2>
+                    </div>
+                    {quarantinedPlugins.length === 0 ? (
+                      <div className="security-well is-success">
+                        <Icon name="check_circle" size={16} />
+                        <span>0 plugins quarantined. No sandbox policy violations detected.</span>
+                      </div>
+                    ) : (
+                      <ul className="security-quarantine-list">
+                        {quarantinedPlugins.map((plugin) => (
+                          <li key={`q-${plugin.id}`} className="security-quarantine-item">
+                            <div className="security-quarantine-item__head">
+                              <strong>{plugin.name}</strong>
+                              <span>v{plugin.version}</span>
+                            </div>
+                            <p className="security-quarantine-item__reason">
+                              {plugin.quarantineReason || plugin.lastError || "Sandbox violation"}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+
+                  <section className="security-card">
+                    <div className="security-card__header">
+                      <Icon name="link" size={18} />
+                      <h2 className="security-card__title">Marketplace Repository URL</h2>
+                    </div>
+                    <p className="security-card__desc">
+                      Configure the HTTPS index endpoint used for marketplace metadata. Non-HTTPS URLs
+                      are rejected to preserve sandbox integrity.
+                    </p>
+
+                    <form className="security-repo-form" onSubmit={(e) => void handleSaveRepoUrl(e)}>
+                      <label htmlFor={repoInputId} className="security-repo-form__label">
+                        Repository Endpoint (HTTPS required)
+                      </label>
+                      <div className="security-repo-form__row">
+                        <input
+                          ref={repoInputRef}
+                          id={repoInputId}
+                          type="url"
+                          className={`security-repo-form__input${repoError ? " has-error" : ""}`}
+                          value={repoInput}
+                          onChange={(e) => {
+                            setRepoInput(e.target.value);
+                            setRepoError(null);
+                            setRepoSavedMsg(null);
+                          }}
+                          placeholder="https://plugins.ensemble-ao3.org"
+                          aria-invalid={Boolean(repoError)}
+                        />
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="md"
+                          icon="save"
+                          disabled={savingRepo}
+                        >
+                          {savingRepo ? "Saving..." : "Save URL"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outlined"
+                          size="md"
+                          disabled={savingRepo || repoUrl === DEFAULT_REPO_URL}
+                          onClick={() => void handleResetRepoUrl()}
+                        >
+                          Reset Default
+                        </Button>
+                      </div>
+
+                      {repoError && (
+                        <div className="security-repo-form__feedback is-error" role="alert">
+                          <Icon name="error" size={15} />
+                          <span>{repoError}</span>
+                        </div>
+                      )}
+
+                      {repoSavedMsg && !repoError && (
+                        <div className="security-repo-form__feedback is-success" role="status">
+                          <Icon name="check_circle" size={15} />
+                          <span>{repoSavedMsg}</span>
+                        </div>
+                      )}
+                    </form>
+                  </section>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <footer className="plugins-telemetry-bar" aria-label="Plugin sandbox telemetry">
+        <div className="plugins-telemetry-bar__left">
+          <span className="plugins-telemetry-bar__metric">
+            <Icon name="extension" size={14} />
+            <span>{plugins.length} installed</span>
+          </span>
+          <span className="plugins-telemetry-bar__sep" aria-hidden="true" />
+          <span
+            className={`plugins-telemetry-bar__metric${quarantinedCount > 0 ? " is-warning" : ""}`}
+          >
+            <Icon name={quarantinedCount > 0 ? "warning" : "verified_user"} size={14} />
+            <span>{quarantinedCount} quarantined</span>
+          </span>
+          <span className="plugins-telemetry-bar__sep" aria-hidden="true" />
+          <span className="plugins-telemetry-bar__metric">
+            <Icon name="memory" size={14} />
+            <span>Memory cap: 64 MB per plugin</span>
+          </span>
+        </div>
+
+        <div className="plugins-telemetry-bar__right">
+          {syncing || activeInstallCount > 0 ? (
+            <M3LoadingIndicator
+              size="compact"
+              contained={false}
+              label={
+                activeInstallCount > 0
+                  ? "Installing plugin package..."
+                  : "Syncing catalog index..."
+              }
+            />
+          ) : (
+            <span className="plugins-telemetry-bar__ready">
+              <Icon name="shield_lock" size={14} />
+              <span>AST Sandbox Ready</span>
+            </span>
+          )}
+        </div>
+      </footer>
+
+      {!onOpenPluginWindow && (
+        <PluginWindowModal
+          windowData={localWindow}
+          open={Boolean(localWindow && localWindow.visible)}
+          onClose={() => setLocalWindow(null)}
+          onWindowUpdate={(nextWin) => setLocalWindow(nextWin)}
+          onExecutionResult={handleExecutionResult}
+          onNotify={notify}
+        />
+      )}
+    </section>
+  );
+}

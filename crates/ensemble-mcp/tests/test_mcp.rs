@@ -31,7 +31,7 @@ fn send_ws_request(url: &str, request: Value) -> Value {
         .expect("connect timeout")
         .expect("ws connect");
 
-        ws.send(Message::Text(request.to_string().into()))
+        ws.send(Message::Text(request.to_string()))
             .await
             .expect("ws send");
 

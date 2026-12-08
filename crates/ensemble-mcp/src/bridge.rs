@@ -79,7 +79,7 @@ impl McpBridge {
                         "method": "ping"
                     });
                     if ws
-                        .send(Message::Text(ping.to_string().into()))
+                        .send(Message::Text(ping.to_string()))
                         .await
                         .is_ok()
                     {
@@ -140,7 +140,7 @@ impl McpBridge {
 
                 if let Ok(Ok((mut ws, _))) = connected {
                     if ws
-                        .send(Message::Text(trimmed.to_string().into()))
+                        .send(Message::Text(trimmed.to_string()))
                         .await
                         .is_ok()
                     {

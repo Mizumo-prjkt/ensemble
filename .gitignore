@@ -18,3 +18,4 @@ tools/
 *.AppImage
 dist/
 target/
+node_modules/

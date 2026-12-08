@@ -1,0 +1,40 @@
+[package]
+name = "ensemble-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "ensemble"
+
+[lib]
+name = "ensemble_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "ensemble"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+ensemble-core.workspace = true
+ensemble-html.workspace = true
+ensemble-theme.workspace = true
+ensemble-plugin-engine.workspace = true
+ensemble-net.workspace = true
+ensemble-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+sysinfo.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+interprocess.workspace = true
+url.workspace = true

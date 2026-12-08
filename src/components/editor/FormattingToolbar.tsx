@@ -1,0 +1,799 @@
+import { useEffect, useRef, useState } from "react";
+import type { Editor } from "@tiptap/react";
+import { WorkSkinClassPicker } from "./WorkSkinClassPicker";
+
+export interface FormattingToolbarProps {
+  editor: Editor | null;
+  disabled?: boolean;
+  workSkinCss: string;
+  onApplyWorkSkinClass: (className: string, mode: "span" | "div") => void;
+  onAddCustomWorkSkinClass?: (className: string, mode: "span" | "div") => void;
+  onInsertImageHtml: (html: string) => void;
+  onInsertSceneBreak: () => void;
+  onInsertLink: (url: string, label?: string) => void;
+  onGenerateImageEmbed?: (
+    url: string,
+    alt: string,
+    width?: number,
+    height?: number,
+  ) => Promise<string>;
+}
+
+export function FormattingToolbar({
+  editor,
+  disabled = false,
+  workSkinCss,
+  onApplyWorkSkinClass,
+  onAddCustomWorkSkinClass,
+  onInsertImageHtml,
+  onInsertSceneBreak,
+  onInsertLink,
+  onGenerateImageEmbed,
+}: FormattingToolbarProps) {
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const workSkinTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const linkPopoverRef = useRef<HTMLDivElement | null>(null);
+  const imagePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const [isNarrow, setIsNarrow] = useState(false);
+  const [workSkinOpen, setWorkSkinOpen] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [imagePopoverOpen, setImagePopoverOpen] = useState(false);
+
+  const [linkUrl, setLinkUrl] = useState("");
+  const [linkLabel, setLinkLabel] = useState("");
+  const [linkError, setLinkError] = useState("");
+
+  const [imageUrl, setImageUrl] = useState("");
+  const [imageAlt, setImageAlt] = useState("");
+  const [imageWidth, setImageWidth] = useState("");
+  const [imageHeight, setImageHeight] = useState("");
+  const [imageError, setImageError] = useState("");
+  const [imageSubmitting, setImageSubmitting] = useState(false);
+
+  useEffect(() => {
+    const el = toolbarRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      setIsNarrow(el.clientWidth < 680);
+    };
+    updateWidth();
+
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(updateWidth);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  }, []);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+
+    const handleDown = (e: MouseEvent) => {
+      if (
+        overflowMenuRef.current &&
+        !overflowMenuRef.current.contains(e.target as globalThis.Node) &&
+        !overflowTriggerRef.current?.contains(e.target as globalThis.Node)
+      ) {
+        setOverflowOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOverflowOpen(false);
+        overflowTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", handleDown);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleDown);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [overflowOpen]);
+
+  useEffect(() => {
+    if (!linkPopoverOpen) return;
+    const handleDown = (e: MouseEvent) => {
+      if (
+        linkPopoverRef.current &&
+        !linkPopoverRef.current.contains(e.target as globalThis.Node)
+      ) {
+        setLinkPopoverOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLinkPopoverOpen(false);
+    };
+    document.addEventListener("mousedown", handleDown);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleDown);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [linkPopoverOpen]);
+
+  useEffect(() => {
+    if (!imagePopoverOpen) return;
+    const handleDown = (e: MouseEvent) => {
+      if (
+        imagePopoverRef.current &&
+        !imagePopoverRef.current.contains(e.target as globalThis.Node)
+      ) {
+        setImagePopoverOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setImagePopoverOpen(false);
+    };
+    document.addEventListener("mousedown", handleDown);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleDown);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [imagePopoverOpen]);
+
+  const canAct = Boolean(editor) && !disabled;
+
+  const openLinkEditor = () => {
+    if (!editor || disabled) return;
+    const existingHref = editor.getAttributes("link").href as string | undefined;
+    setLinkUrl(existingHref ?? "https://");
+    setLinkLabel("");
+    setLinkError("");
+    setImagePopoverOpen(false);
+    setWorkSkinOpen(false);
+    setOverflowOpen(false);
+    setLinkPopoverOpen(true);
+  };
+
+  const openImageEditor = () => {
+    if (!editor || disabled) return;
+    setImageUrl("https://");
+    setImageAlt("");
+    setImageWidth("");
+    setImageHeight("");
+    setImageError("");
+    setLinkPopoverOpen(false);
+    setWorkSkinOpen(false);
+    setOverflowOpen(false);
+    setImagePopoverOpen(true);
+  };
+
+  const submitLink = () => {
+    const trimmed = linkUrl.trim();
+    if (trimmed && !/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("#")) {
+      setLinkError("Use an https:// URL supported by AO3 links.");
+      return;
+    }
+    setLinkError("");
+    onInsertLink(trimmed, linkLabel);
+    setLinkPopoverOpen(false);
+  };
+
+  const submitImage = async () => {
+    const trimmed = imageUrl.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      setImageError("Use an https:// URL supported by AO3 embeds.");
+      return;
+    }
+    const w = imageWidth.trim() ? Number.parseInt(imageWidth, 10) : undefined;
+    const h = imageHeight.trim() ? Number.parseInt(imageHeight, 10) : undefined;
+    setImageSubmitting(true);
+    setImageError("");
+    try {
+      if (onGenerateImageEmbed) {
+        const html = await onGenerateImageEmbed(trimmed, imageAlt.trim(), w, h);
+        onInsertImageHtml(html);
+      } else {
+        const attrs = [
+          `src="${trimmed.replace(/"/g, "&quot;")}"`,
+          `alt="${imageAlt.trim().replace(/"/g, "&quot;")}"`,
+        ];
+        if (w && w > 0) attrs.push(`width="${w}"`);
+        if (h && h > 0) attrs.push(`height="${h}"`);
+        onInsertImageHtml(`<img ${attrs.join(" ")} />`);
+      }
+      setImagePopoverOpen(false);
+    } catch (err) {
+      setImageError(
+        err instanceof Error
+          ? err.message
+          : "Could not insert image embed. Verify the URL and try again.",
+      );
+    } finally {
+      setImageSubmitting(false);
+    }
+  };
+
+  const isBold = editor?.isActive("bold") ?? false;
+  const isItalic = editor?.isActive("italic") ?? false;
+  const isUnderline = editor?.isActive("underline") ?? false;
+  const isStrike = editor?.isActive("strike") ?? false;
+  const isH1 = editor?.isActive("heading", { level: 1 }) ?? false;
+  const isH2 = editor?.isActive("heading", { level: 2 }) ?? false;
+  const isBlockquote = editor?.isActive("blockquote") ?? false;
+  const isBulletList = editor?.isActive("bulletList") ?? false;
+  const isOrderedList = editor?.isActive("orderedList") ?? false;
+  const isLink = editor?.isActive("link") ?? false;
+
+  const secondaryItems = (
+    <>
+      <div className="toolbar-cluster">
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isH1 ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isH1}
+          aria-label="Heading 1"
+          title="Heading 1"
+          onClick={() =>
+            editor?.chain().focus().toggleHeading({ level: 1 }).run()
+          }
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_h1
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isH2 ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isH2}
+          aria-label="Heading 2"
+          title="Heading 2"
+          onClick={() =>
+            editor?.chain().focus().toggleHeading({ level: 2 }).run()
+          }
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_h2
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isBlockquote ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isBlockquote}
+          aria-label="Blockquote"
+          title="Blockquote"
+          onClick={() => editor?.chain().focus().toggleBlockquote().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_quote
+          </span>
+        </button>
+      </div>
+
+      <span className="toolbar-divider" aria-hidden="true" />
+
+      <div className="toolbar-cluster">
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isBulletList ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isBulletList}
+          aria-label="Bulleted list"
+          title="Bulleted list"
+          onClick={() => editor?.chain().focus().toggleBulletList().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_list_bulleted
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isOrderedList ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isOrderedList}
+          aria-label="Numbered list"
+          title="Numbered list"
+          onClick={() => editor?.chain().focus().toggleOrderedList().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_list_numbered
+          </span>
+        </button>
+      </div>
+
+      <span className="toolbar-divider" aria-hidden="true" />
+
+      <div className="toolbar-cluster">
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isLink ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isLink}
+          aria-label="Insert or edit link"
+          title="Insert link"
+          onClick={openLinkEditor}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            link
+          </span>
+        </button>
+        <button
+          type="button"
+          className="toolbar-icon-btn"
+          disabled={!canAct}
+          aria-label="Insert image"
+          title="Insert image"
+          onClick={openImageEditor}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            image
+          </span>
+        </button>
+        <button
+          type="button"
+          className="toolbar-icon-btn"
+          disabled={!canAct}
+          aria-label="Insert scene break"
+          title="Scene break (<hr />)"
+          onClick={onInsertSceneBreak}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            horizontal_rule
+          </span>
+        </button>
+      </div>
+    </>
+  );
+
+  return (
+    <div
+      ref={toolbarRef}
+      className="formatting-toolbar"
+      role="toolbar"
+      aria-label="Manuscript formatting"
+    >
+      {/* Primary formatting cluster: B I U S */}
+      <div className="toolbar-cluster">
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isBold ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isBold}
+          aria-label="Bold (Ctrl+B)"
+          title="Bold (Ctrl+B)"
+          onClick={() => editor?.chain().focus().toggleBold().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_bold
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isItalic ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isItalic}
+          aria-label="Italic (Ctrl+I)"
+          title="Italic (Ctrl+I)"
+          onClick={() => editor?.chain().focus().toggleItalic().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_italic
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isUnderline ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isUnderline}
+          aria-label="Underline (Ctrl+U)"
+          title="Underline (Ctrl+U)"
+          onClick={() => editor?.chain().focus().toggleUnderline().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            format_underlined
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`toolbar-icon-btn${isStrike ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-pressed={isStrike}
+          aria-label="Strikethrough"
+          title="Strikethrough"
+          onClick={() => editor?.chain().focus().toggleStrike().run()}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            strikethrough_s
+          </span>
+        </button>
+      </div>
+
+      <span className="toolbar-divider" aria-hidden="true" />
+
+      {!isNarrow && (
+        <>
+          {secondaryItems}
+          <span className="toolbar-divider" aria-hidden="true" />
+        </>
+      )}
+
+      {/* Work Skin Picker */}
+      <div className="toolbar-popover-anchor">
+        <button
+          ref={workSkinTriggerRef}
+          type="button"
+          className={`toolbar-pill-btn${workSkinOpen ? " is-active" : ""}`}
+          disabled={!canAct}
+          aria-haspopup="dialog"
+          aria-expanded={workSkinOpen}
+          onClick={() => {
+            setLinkPopoverOpen(false);
+            setImagePopoverOpen(false);
+            setOverflowOpen(false);
+            setWorkSkinOpen((prev) => !prev);
+          }}
+        >
+          <span className="material-symbols-rounded" aria-hidden="true">
+            palette
+          </span>
+          <span>Work Skin</span>
+          <span className="material-symbols-rounded" aria-hidden="true">
+            keyboard_arrow_down
+          </span>
+        </button>
+
+        <WorkSkinClassPicker
+          open={workSkinOpen}
+          workSkinCss={workSkinCss}
+          onSelectClass={(className, mode) => {
+            onApplyWorkSkinClass(className, mode);
+          }}
+          onAddCustomClass={onAddCustomWorkSkinClass}
+          onClose={(reason) => {
+            setWorkSkinOpen(false);
+            if (reason === "escape") {
+              workSkinTriggerRef.current?.focus();
+            }
+          }}
+        />
+      </div>
+
+      {/* Clear Formatting + Overflow */}
+      <div className="toolbar-cluster toolbar-cluster-end">
+        {!isNarrow && (
+          <button
+            type="button"
+            className="toolbar-icon-btn"
+            disabled={!canAct}
+            aria-label="Clear formatting"
+            title="Clear formatting"
+            onClick={() =>
+              editor?.chain().focus().unsetAllMarks().clearNodes().run()
+            }
+          >
+            <span className="material-symbols-rounded" aria-hidden="true">
+              format_clear
+            </span>
+          </button>
+        )}
+
+        {isNarrow && (
+          <div className="toolbar-popover-anchor">
+            <button
+              ref={overflowTriggerRef}
+              type="button"
+              className={`toolbar-icon-btn${overflowOpen ? " is-active" : ""}`}
+              disabled={!canAct}
+              aria-haspopup="menu"
+              aria-expanded={overflowOpen}
+              aria-label="More formatting options"
+              title="More formatting options"
+              onClick={() => {
+                setWorkSkinOpen(false);
+                setLinkPopoverOpen(false);
+                setImagePopoverOpen(false);
+                setOverflowOpen((prev) => !prev);
+              }}
+            >
+              <span className="material-symbols-rounded" aria-hidden="true">
+                more_horiz
+              </span>
+            </button>
+
+            {overflowOpen && (
+              <div
+                ref={overflowMenuRef}
+                className="toolbar-overflow-popover"
+                role="menu"
+                aria-label="Secondary formatting tools"
+              >
+                <div className="toolbar-overflow-grid">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isH1 ? " is-active" : ""}`}
+                    onClick={() => {
+                      editor?.chain().focus().toggleHeading({ level: 1 }).run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_h1
+                    </span>
+                    <span>Heading 1</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isH2 ? " is-active" : ""}`}
+                    onClick={() => {
+                      editor?.chain().focus().toggleHeading({ level: 2 }).run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_h2
+                    </span>
+                    <span>Heading 2</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isBlockquote ? " is-active" : ""}`}
+                    onClick={() => {
+                      editor?.chain().focus().toggleBlockquote().run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_quote
+                    </span>
+                    <span>Blockquote</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isBulletList ? " is-active" : ""}`}
+                    onClick={() => {
+                      editor?.chain().focus().toggleBulletList().run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_list_bulleted
+                    </span>
+                    <span>Bulleted List</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isOrderedList ? " is-active" : ""}`}
+                    onClick={() => {
+                      editor?.chain().focus().toggleOrderedList().run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_list_numbered
+                    </span>
+                    <span>Numbered List</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-overflow-item${isLink ? " is-active" : ""}`}
+                    onClick={openLinkEditor}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      link
+                    </span>
+                    <span>Insert Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-overflow-item"
+                    onClick={openImageEditor}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      image
+                    </span>
+                    <span>Insert Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-overflow-item"
+                    onClick={() => {
+                      onInsertSceneBreak();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      horizontal_rule
+                    </span>
+                    <span>Scene Break</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-overflow-item"
+                    onClick={() => {
+                      editor?.chain().focus().unsetAllMarks().clearNodes().run();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="material-symbols-rounded" aria-hidden="true">
+                      format_clear
+                    </span>
+                    <span>Clear Format</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Inline Link Popover */}
+      {linkPopoverOpen && (
+        <div
+          ref={linkPopoverRef}
+          className="toolbar-inline-dialog"
+          role="dialog"
+          aria-label="Insert AO3 link"
+        >
+          <div className="toolbar-dialog-field">
+            <label htmlFor="toolbar-link-url">Destination URL</label>
+            <input
+              id="toolbar-link-url"
+              type="url"
+              value={linkUrl}
+              onChange={(e) => setLinkUrl(e.target.value)}
+              placeholder="https://archiveofourown.org/..."
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitLink();
+                }
+              }}
+            />
+          </div>
+          {editor?.state.selection.empty && (
+            <div className="toolbar-dialog-field">
+              <label htmlFor="toolbar-link-label">Link text (optional)</label>
+              <input
+                id="toolbar-link-label"
+                type="text"
+                value={linkLabel}
+                onChange={(e) => setLinkLabel(e.target.value)}
+                placeholder="Read author notes"
+              />
+            </div>
+          )}
+          {linkError && (
+            <p className="toolbar-dialog-error" role="alert">
+              <span className="material-symbols-rounded" aria-hidden="true">
+                error
+              </span>
+              <span>{linkError}</span>
+            </p>
+          )}
+          <div className="toolbar-dialog-actions">
+            {isLink && (
+              <button
+                type="button"
+                className="editor-btn-text"
+                onClick={() => {
+                  onInsertLink("");
+                  setLinkPopoverOpen(false);
+                }}
+              >
+                Remove link
+              </button>
+            )}
+            <button
+              type="button"
+              className="editor-btn-text"
+              onClick={() => setLinkPopoverOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="editor-btn-primary"
+              onClick={submitLink}
+            >
+              Apply Link
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Image Popover */}
+      {imagePopoverOpen && (
+        <div
+          ref={imagePopoverRef}
+          className="toolbar-inline-dialog"
+          role="dialog"
+          aria-label="Insert AO3 image"
+        >
+          <div className="toolbar-dialog-field">
+            <label htmlFor="toolbar-image-url">Hosted image URL</label>
+            <input
+              id="toolbar-image-url"
+              type="url"
+              value={imageUrl}
+              onChange={(e) => setImageUrl(e.target.value)}
+              placeholder="https://example.com/illustration.png"
+            />
+          </div>
+          <div className="toolbar-dialog-field">
+            <label htmlFor="toolbar-image-alt">Alt text description</label>
+            <input
+              id="toolbar-image-alt"
+              type="text"
+              value={imageAlt}
+              onChange={(e) => setImageAlt(e.target.value)}
+              placeholder="Describe the image for screen readers"
+            />
+          </div>
+          <div className="toolbar-dialog-row">
+            <div className="toolbar-dialog-field">
+              <label htmlFor="toolbar-image-width">Width (px)</label>
+              <input
+                id="toolbar-image-width"
+                type="number"
+                min={1}
+                value={imageWidth}
+                onChange={(e) => setImageWidth(e.target.value)}
+                placeholder="Auto"
+              />
+            </div>
+            <div className="toolbar-dialog-field">
+              <label htmlFor="toolbar-image-height">Height (px)</label>
+              <input
+                id="toolbar-image-height"
+                type="number"
+                min={1}
+                value={imageHeight}
+                onChange={(e) => setImageHeight(e.target.value)}
+                placeholder="Auto"
+              />
+            </div>
+          </div>
+          {imageError && (
+            <p className="toolbar-dialog-error" role="alert">
+              <span className="material-symbols-rounded" aria-hidden="true">
+                error
+              </span>
+              <span>{imageError}</span>
+            </p>
+          )}
+          <div className="toolbar-dialog-actions">
+            <button
+              type="button"
+              className="editor-btn-text"
+              onClick={() => setImagePopoverOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="editor-btn-primary"
+              disabled={imageSubmitting}
+              onClick={() => {
+                void submitImage();
+              }}
+            >
+              {imageSubmitting ? "Inserting..." : "Insert Image"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

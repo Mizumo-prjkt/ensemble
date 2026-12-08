@@ -68,6 +68,8 @@ impl Default for ProjectLoadReport {
     }
 }
 
+pub type LoadProgressCallback<'a> = &'a mut dyn FnMut(i32, &str);
+
 pub struct ProjectSerializer;
 
 impl ProjectSerializer {
@@ -103,7 +105,7 @@ impl ProjectSerializer {
     pub fn load_with_validation(
         path: impl AsRef<Path>,
         project: &mut Ao3Project,
-        mut progress: Option<&mut dyn FnMut(i32, &str)>,
+        mut progress: Option<LoadProgressCallback<'_>>,
     ) -> ProjectLoadReport {
         let path_ref = path.as_ref();
         let path_str = path_ref.to_string_lossy().to_string();

@@ -1,0 +1,911 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import type { Editor } from "@tiptap/react";
+import { copyToClipboard, readFromClipboard } from "../../lib/tauri";
+import type { ContextMenuStyle, DiagnosticItemDto, EditorMode } from "../../types/ipc";
+import {
+  ContextMenu,
+  type ContextMenuFormatAction,
+  type ContextMenuItem,
+} from "../ui/ContextMenu";
+import {
+  RichTextEditor,
+  type RichTextEditorHandle,
+  type SearchResultSummary,
+} from "./RichTextEditor";
+import { CodeEditorPane, type CodeEditorPaneHandle } from "./CodeEditorPane";
+import { FormattingToolbar } from "./FormattingToolbar";
+import { DiagnosticsBanner } from "./DiagnosticsBanner";
+import { FindReplaceBar } from "./FindReplaceBar";
+import { Ao3LivePreview } from "./Ao3LivePreview";
+
+export interface EditorWorkspaceProps {
+  chapterId: string;
+  chapterTitle: string;
+  chapterHtml: string;
+  workSkinCss: string;
+  activeMode: EditorMode;
+  showPreview: boolean;
+  diagnostics: DiagnosticItemDto[];
+  cssDiagnostics?: DiagnosticItemDto[];
+  diagnosticsSummary?: string;
+  diagnosticsExpanded?: boolean;
+  proseFont?: string;
+  codeFont?: string;
+  proseFontSize?: number;
+  appTheme?: "reversi" | "paper-light" | "darker";
+  contextMenuStyle?: ContextMenuStyle;
+  onChangeMenuStyle?: (style: ContextMenuStyle) => void;
+  onModeChange: (mode: EditorMode) => void;
+  onChapterHtmlChange: (html: string) => void;
+  onWorkSkinCssChange: (css: string) => void;
+  onCursorChange?: (line: number, col: number) => void;
+  onToggleDiagnosticsExpanded?: () => void;
+  onGenerateImageEmbed?: (
+    url: string,
+    alt: string,
+    width?: number,
+    height?: number,
+  ) => Promise<string>;
+  onFormatHtml?: () => void;
+}
+
+const MODE_TABS: { id: EditorMode; label: string; icon: string }[] = [
+  { id: "rich", label: "Rich Text", icon: "edit_note" },
+  { id: "html", label: "Raw HTML", icon: "code" },
+  { id: "css", label: "Work Skin CSS", icon: "brush" },
+];
+
+export function EditorWorkspace({
+  chapterId,
+  chapterTitle,
+  chapterHtml,
+  workSkinCss,
+  activeMode,
+  showPreview,
+  diagnostics,
+  cssDiagnostics = [],
+  diagnosticsSummary,
+  diagnosticsExpanded,
+  proseFont,
+  codeFont,
+  proseFontSize,
+  appTheme = "reversi",
+  contextMenuStyle = "material-expressive",
+  onChangeMenuStyle,
+  onModeChange,
+  onChapterHtmlChange,
+  onWorkSkinCssChange,
+  onCursorChange,
+  onToggleDiagnosticsExpanded,
+  onGenerateImageEmbed,
+  onFormatHtml,
+}: EditorWorkspaceProps) {
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const richEditorRef = useRef<RichTextEditorHandle | null>(null);
+  const htmlEditorRef = useRef<CodeEditorPaneHandle | null>(null);
+  const cssEditorRef = useRef<CodeEditorPaneHandle | null>(null);
+  const tabButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const [richEditorInstance, setRichEditorInstance] = useState<Editor | null>(
+    null,
+  );
+  const [, setToolbarTick] = useState(0);
+  const [internalDiagExpanded, setInternalDiagExpanded] = useState(false);
+  const [diagDismissed, setDiagDismissed] = useState(false);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [showReplace, setShowReplace] = useState(false);
+  const [splitPercent, setSplitPercent] = useState(56);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    targetMode: EditorMode;
+  }>({ open: false, x: 0, y: 0, targetMode: "rich" });
+
+  const detectedWorkSkinClasses = useMemo(() => {
+    const found = new Set<string>();
+    const regex = /\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(workSkinCss)) !== null) {
+      const cls = match[1];
+      if (cls !== "chapter-content" && cls !== "workskin") {
+        found.add(cls);
+      }
+    }
+    if (found.size === 0) {
+      return ["notice-card", "whisper", "letter-block", "chapter-epigraph"];
+    }
+    return Array.from(found).slice(0, 12);
+  }, [workSkinCss]);
+
+  const handleOpenContextMenu = useCallback(
+    (targetMode: EditorMode) => (event: ReactMouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setCtxMenu({
+        open: true,
+        x: event.clientX,
+        y: event.clientY,
+        targetMode,
+      });
+    },
+    [],
+  );
+
+  const closeContextMenu = useCallback(() => {
+    setCtxMenu((prev) => ({ ...prev, open: false }));
+  }, []);
+
+  const menuStyleSubmenuItem: ContextMenuItem | null = useMemo(
+    () =>
+      onChangeMenuStyle
+        ? {
+            type: "submenu",
+            id: "ctx-menu-style",
+            label: "Menu Style",
+            icon: "palette",
+            children: [
+              {
+                id: "style-expressive",
+                label: "Material 3 Expressive",
+                icon: "auto_awesome_mosaic",
+                checked: contextMenuStyle === "material-expressive",
+                onSelect: () => onChangeMenuStyle("material-expressive"),
+              },
+              {
+                id: "style-compact",
+                label: "Material 3 Compact",
+                icon: "density_small",
+                checked: contextMenuStyle === "material-compact",
+                onSelect: () => onChangeMenuStyle("material-compact"),
+              },
+              {
+                id: "style-tonal",
+                label: "Material 3 Tonal",
+                icon: "contrast",
+                checked: contextMenuStyle === "material-tonal",
+                onSelect: () => onChangeMenuStyle("material-tonal"),
+              },
+            ],
+          }
+        : null,
+    [contextMenuStyle, onChangeMenuStyle],
+  );
+
+  const quickFormatActions: ContextMenuFormatAction[] | undefined =
+    ctxMenu.open && ctxMenu.targetMode === "rich" && richEditorInstance
+      ? [
+          {
+            id: "fmt-bold",
+            label: "Bold (Ctrl+B)",
+            icon: "format_bold",
+            active: richEditorInstance.isActive("bold"),
+            onSelect: () => richEditorInstance.chain().focus().toggleBold().run(),
+          },
+          {
+            id: "fmt-italic",
+            label: "Italic (Ctrl+I)",
+            icon: "format_italic",
+            active: richEditorInstance.isActive("italic"),
+            onSelect: () => richEditorInstance.chain().focus().toggleItalic().run(),
+          },
+          {
+            id: "fmt-underline",
+            label: "Underline (Ctrl+U)",
+            icon: "format_underlined",
+            active: richEditorInstance.isActive("underline"),
+            onSelect: () => richEditorInstance.chain().focus().toggleUnderline().run(),
+          },
+          {
+            id: "fmt-strike",
+            label: "Strikethrough",
+            icon: "strikethrough_s",
+            active: richEditorInstance.isActive("strike"),
+            onSelect: () => richEditorInstance.chain().focus().toggleStrike().run(),
+          },
+          {
+            id: "fmt-clear",
+            label: "Clear Formatting",
+            icon: "format_clear",
+            onSelect: () => {
+              richEditorInstance.chain().focus().unsetAllMarks().clearNodes().run();
+            },
+          },
+        ]
+      : undefined;
+
+  const contextMenuItems: ContextMenuItem[] = useMemo(() => {
+    if (!ctxMenu.open) return [];
+
+    if (ctxMenu.targetMode === "rich") {
+      const editor = richEditorInstance;
+      const sel = editor?.state.selection;
+      const hasSel = Boolean(editor && sel && !sel.empty);
+      const selectedText =
+        editor && sel && !sel.empty
+          ? editor.state.doc.textBetween(sel.from, sel.to, "\n")
+          : "";
+      const activeSkin = richEditorRef.current?.getActiveWorkSkinInfo() ?? {
+        spanClass: null,
+        divClass: null,
+      };
+
+      const skinChildren: ContextMenuItem & { type: "submenu" } = {
+        type: "submenu",
+        id: "ctx-workskin",
+        label: "Work Skin Style",
+        icon: "brush",
+        children: [
+          ...detectedWorkSkinClasses.map((cls) => ({
+            id: `apply-span-${cls}`,
+            label: `Inline .${cls}`,
+            icon: "code",
+            checked: activeSkin.spanClass === cls,
+            onSelect: () => richEditorRef.current?.applyWorkSkinClass(cls, "span"),
+          })),
+          ...detectedWorkSkinClasses.slice(0, 6).map((cls) => ({
+            id: `apply-div-${cls}`,
+            label: `Block div.${cls}`,
+            icon: "view_agenda",
+            checked: activeSkin.divClass === cls,
+            onSelect: () => richEditorRef.current?.applyWorkSkinClass(cls, "div"),
+          })),
+          ...(activeSkin.spanClass
+            ? [
+                {
+                  id: "remove-span-skin",
+                  label: `Remove .${activeSkin.spanClass}`,
+                  icon: "format_clear",
+                  onSelect: () => richEditorRef.current?.removeWorkSkinClass("span"),
+                },
+              ]
+            : []),
+          ...(activeSkin.divClass
+            ? [
+                {
+                  id: "remove-div-skin",
+                  label: `Unwrap div.${activeSkin.divClass}`,
+                  icon: "format_clear",
+                  onSelect: () => richEditorRef.current?.removeWorkSkinClass("div"),
+                },
+              ]
+            : []),
+        ],
+      };
+
+      const items: ContextMenuItem[] = [
+        {
+          id: "ctx-cut",
+          label: "Cut",
+          icon: "content_cut",
+          shortcut: "Ctrl+X",
+          disabled: !hasSel,
+          onSelect: () => {
+            if (!editor || !hasSel) return;
+            void copyToClipboard(selectedText);
+            editor.chain().focus().deleteSelection().run();
+          },
+        },
+        {
+          id: "ctx-copy",
+          label: "Copy",
+          icon: "content_copy",
+          shortcut: "Ctrl+C",
+          disabled: !hasSel,
+          onSelect: () => {
+            if (selectedText) void copyToClipboard(selectedText);
+          },
+        },
+        {
+          id: "ctx-paste",
+          label: "Paste",
+          icon: "content_paste",
+          shortcut: "Ctrl+V",
+          onSelect: () => {
+            void readFromClipboard().then((txt) => {
+              if (!editor || !txt) return;
+              editor.chain().focus().insertContent(txt).run();
+            });
+          },
+        },
+        {
+          id: "ctx-paste-plain",
+          label: "Paste as Plain Text",
+          icon: "content_paste_go",
+          shortcut: "Ctrl+Shift+V",
+          onSelect: () => {
+            void readFromClipboard().then((txt) => {
+              if (!editor || !txt) return;
+              const { from, to } = editor.state.selection;
+              const tr = editor.state.tr.insertText(txt, from, to);
+              editor.view.dispatch(tr);
+              editor.commands.focus();
+            });
+          },
+        },
+        {
+          id: "ctx-delete",
+          label: "Delete",
+          icon: "backspace",
+          disabled: !hasSel,
+          onSelect: () => editor?.chain().focus().deleteSelection().run(),
+        },
+        { type: "divider", id: "ctx-rich-div-1" },
+        {
+          id: "ctx-select-all",
+          label: "Select All",
+          icon: "select_all",
+          shortcut: "Ctrl+A",
+          onSelect: () => editor?.chain().focus().selectAll().run(),
+        },
+        skinChildren,
+        {
+          id: "ctx-find",
+          label: "Find & Replace",
+          icon: "find_in_page",
+          shortcut: "Ctrl+F",
+          onSelect: () => {
+            setFindOpen(true);
+            setShowReplace(false);
+          },
+        },
+      ];
+
+      if (menuStyleSubmenuItem) {
+        items.push({ type: "divider", id: "ctx-rich-div-2" }, menuStyleSubmenuItem);
+      }
+      return items;
+    }
+
+    const codeHandle =
+      ctxMenu.targetMode === "html" ? htmlEditorRef.current : cssEditorRef.current;
+    const hasSel = codeHandle?.hasSelection() ?? false;
+
+    const codeItems: ContextMenuItem[] = [
+      {
+        id: "ctx-code-cut",
+        label: "Cut",
+        icon: "content_cut",
+        shortcut: "Ctrl+X",
+        disabled: !hasSel,
+        onSelect: () => {
+          const cut = codeHandle?.cutSelection() ?? "";
+          if (cut) void copyToClipboard(cut);
+        },
+      },
+      {
+        id: "ctx-code-copy",
+        label: "Copy",
+        icon: "content_copy",
+        shortcut: "Ctrl+C",
+        disabled: !hasSel,
+        onSelect: () => {
+          const sel = codeHandle?.getSelectedText() ?? "";
+          if (sel) void copyToClipboard(sel);
+        },
+      },
+      {
+        id: "ctx-code-paste",
+        label: "Paste",
+        icon: "content_paste",
+        shortcut: "Ctrl+V",
+        onSelect: () => {
+          void readFromClipboard().then((txt) => {
+            if (txt) codeHandle?.pasteText(txt);
+          });
+        },
+      },
+      {
+        id: "ctx-code-delete",
+        label: "Delete",
+        icon: "backspace",
+        disabled: !hasSel,
+        onSelect: () => codeHandle?.deleteSelection(),
+      },
+      { type: "divider", id: "ctx-code-div-1" },
+      {
+        id: "ctx-code-select-all",
+        label: "Select All",
+        icon: "select_all",
+        shortcut: "Ctrl+A",
+        onSelect: () => codeHandle?.selectAll(),
+      },
+      ...(ctxMenu.targetMode === "html" && onFormatHtml
+        ? [
+            {
+              id: "ctx-code-format",
+              label: "Format AO3 HTML",
+              icon: "auto_fix_high",
+              onSelect: onFormatHtml,
+            },
+          ]
+        : []),
+      {
+        id: "ctx-code-find",
+        label: "Find & Replace",
+        icon: "find_in_page",
+        shortcut: "Ctrl+F",
+        onSelect: () => {
+          setFindOpen(true);
+          setShowReplace(true);
+        },
+      },
+    ];
+
+    if (menuStyleSubmenuItem) {
+      codeItems.push({ type: "divider", id: "ctx-code-div-2" }, menuStyleSubmenuItem);
+    }
+    return codeItems;
+  }, [
+    ctxMenu.open,
+    ctxMenu.targetMode,
+    richEditorInstance,
+    detectedWorkSkinClasses,
+    menuStyleSubmenuItem,
+    onFormatHtml,
+  ]);
+
+  const effectiveDiagExpanded = diagnosticsExpanded ?? internalDiagExpanded;
+  const activeDiagnostics =
+    activeMode === "css" ? cssDiagnostics : diagnostics;
+
+  useEffect(() => {
+    if (activeDiagnostics.length > 0) {
+      setDiagDismissed(false);
+    }
+  }, [activeDiagnostics.length]);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+
+      if (key === "f") {
+        event.preventDefault();
+        setFindOpen(true);
+        setShowReplace(false);
+      } else if (key === "r" || key === "h") {
+        event.preventDefault();
+        setFindOpen(true);
+        setShowReplace(true);
+      } else if (key === "1") {
+        event.preventDefault();
+        onModeChange("rich");
+      } else if (key === "2") {
+        event.preventDefault();
+        onModeChange("html");
+      } else if (key === "3") {
+        event.preventDefault();
+        onModeChange("css");
+      }
+    };
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [onModeChange]);
+
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const next = ((e.clientX - rect.left) / rect.width) * 100;
+      setSplitPercent(Math.min(75, Math.max(30, Math.round(next))));
+    };
+
+    const handlePointerUp = () => {
+      setIsDraggingSplit(false);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+    };
+  }, [isDraggingSplit]);
+
+  const getActiveSearchTarget = useCallback(() => {
+    if (activeMode === "rich") return richEditorRef.current;
+    if (activeMode === "html") return htmlEditorRef.current;
+    return cssEditorRef.current;
+  }, [activeMode]);
+
+  const handleFindQueryChange = useCallback(
+    (query: string, matchCase: boolean): SearchResultSummary => {
+      return (
+        getActiveSearchTarget()?.findMatches(query, matchCase) ?? {
+          count: 0,
+          currentIndex: 0,
+        }
+      );
+    },
+    [getActiveSearchTarget],
+  );
+
+  const handleFindNext = useCallback(
+    (query: string, matchCase: boolean): SearchResultSummary => {
+      return (
+        getActiveSearchTarget()?.findNext(query, matchCase) ?? {
+          count: 0,
+          currentIndex: 0,
+        }
+      );
+    },
+    [getActiveSearchTarget],
+  );
+
+  const handleFindPrev = useCallback(
+    (query: string, matchCase: boolean): SearchResultSummary => {
+      return (
+        getActiveSearchTarget()?.findPrev(query, matchCase) ?? {
+          count: 0,
+          currentIndex: 0,
+        }
+      );
+    },
+    [getActiveSearchTarget],
+  );
+
+  const handleReplaceCurrent = useCallback(
+    (
+      query: string,
+      replacement: string,
+      matchCase: boolean,
+    ): SearchResultSummary => {
+      return (
+        getActiveSearchTarget()?.replaceCurrent(
+          query,
+          replacement,
+          matchCase,
+        ) ?? {
+          count: 0,
+          currentIndex: 0,
+        }
+      );
+    },
+    [getActiveSearchTarget],
+  );
+
+  const handleReplaceAll = useCallback(
+    (query: string, replacement: string, matchCase: boolean): number => {
+      return (
+        getActiveSearchTarget()?.replaceAll(query, replacement, matchCase) ?? 0
+      );
+    },
+    [getActiveSearchTarget],
+  );
+
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    let nextIndex = idx;
+    if (event.key === "ArrowRight") {
+      nextIndex = (idx + 1) % MODE_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (idx - 1 + MODE_TABS.length) % MODE_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = MODE_TABS.length - 1;
+    } else {
+      return;
+    }
+
+    event.preventDefault();
+    onModeChange(MODE_TABS[nextIndex].id);
+    tabButtonRefs.current[nextIndex]?.focus();
+  };
+
+  const handleJumpToLine = useCallback(
+    (line: number, col = 1) => {
+      if (activeMode === "css") {
+        cssEditorRef.current?.jumpToLine(line, col);
+        return;
+      }
+      if (activeMode !== "html") {
+        onModeChange("html");
+      }
+      window.setTimeout(() => {
+        htmlEditorRef.current?.jumpToLine(line, col);
+      }, 0);
+    },
+    [activeMode, onModeChange],
+  );
+
+  const handleAddCustomWorkSkinClass = useCallback(
+    (className: string, mode: "span" | "div") => {
+      const existingPattern = new RegExp(`\\.${className}\\b`);
+      if (existingPattern.test(workSkinCss)) return;
+      const stub =
+        mode === "span"
+          ? `\n\n/* Custom inline Work Skin class */\n.${className} {\n  font-style: italic;\n}\n`
+          : `\n\n/* Custom block Work Skin class */\n.${className} {\n  border: 1px solid #888;\n  padding: 0.75rem 1rem;\n  margin: 1rem 0;\n}\n`;
+      onWorkSkinCssChange(`${workSkinCss.trimEnd()}${stub}`);
+    },
+    [workSkinCss, onWorkSkinCssChange],
+  );
+
+  const handleToggleDiagnostics = () => {
+    if (onToggleDiagnosticsExpanded) {
+      onToggleDiagnosticsExpanded();
+    } else {
+      setInternalDiagExpanded((prev) => !prev);
+    }
+  };
+
+  const editorPaneStyle = showPreview
+    ? { flexBasis: `${splitPercent}%`, flexGrow: 0, flexShrink: 0 }
+    : { flex: 1 };
+
+  return (
+    <div ref={workspaceRef} className="editor-workspace">
+      {/* Mode bar: Segmented tabs + Find Ctrl+F */}
+      <div className="editor-mode-bar">
+        <div
+          className="editor-mode-track"
+          role="tablist"
+          aria-label="Editor modes"
+        >
+          {MODE_TABS.map((tab, idx) => {
+            const isSelected = activeMode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                id={`editor-tab-${tab.id}`}
+                aria-selected={isSelected}
+                aria-controls={`editor-panel-${tab.id}`}
+                tabIndex={isSelected ? 0 : -1}
+                className={`editor-mode-tab${isSelected ? " is-active" : ""}`}
+                onClick={() => onModeChange(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              >
+                <span className="material-symbols-rounded" aria-hidden="true">
+                  {tab.icon}
+                </span>
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="editor-mode-bar-actions">
+          {activeMode === "html" && onFormatHtml && (
+            <button
+              type="button"
+              className="editor-bar-chip"
+              onClick={onFormatHtml}
+            >
+              <span className="material-symbols-rounded" aria-hidden="true">
+                code
+              </span>
+              <span>Format HTML</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`editor-bar-chip${findOpen ? " is-active" : ""}`}
+            aria-pressed={findOpen}
+            onClick={() => {
+              if (findOpen) {
+                setFindOpen(false);
+                getActiveSearchTarget()?.focus();
+              } else {
+                setFindOpen(true);
+              }
+            }}
+          >
+            <span className="material-symbols-rounded" aria-hidden="true">
+              find_in_page
+            </span>
+            <span>Find</span>
+            <kbd className="editor-shortcut-kbd">Ctrl+F</kbd>
+          </button>
+        </div>
+      </div>
+
+      {/* Formatting Toolbar (Rich Text mode) */}
+      {activeMode === "rich" && (
+        <FormattingToolbar
+          editor={richEditorInstance}
+          workSkinCss={workSkinCss}
+          onApplyWorkSkinClass={(className, mode) =>
+            richEditorRef.current?.applyWorkSkinClass(className, mode)
+          }
+          onAddCustomWorkSkinClass={handleAddCustomWorkSkinClass}
+          onInsertImageHtml={(imgHtml) =>
+            richEditorRef.current?.insertImageHtml(imgHtml)
+          }
+          onInsertSceneBreak={() => richEditorRef.current?.insertSceneBreak()}
+          onInsertLink={(url, label) =>
+            richEditorRef.current?.insertLink(url, label)
+          }
+          onGenerateImageEmbed={onGenerateImageEmbed}
+        />
+      )}
+
+      {/* Inline Find & Replace Bar */}
+      <FindReplaceBar
+        open={findOpen}
+        showReplace={showReplace}
+        mode={activeMode}
+        onClose={() => {
+          setFindOpen(false);
+          getActiveSearchTarget()?.focus();
+        }}
+        onToggleReplace={() => setShowReplace((prev) => !prev)}
+        onQueryChange={handleFindQueryChange}
+        onFindNext={handleFindNext}
+        onFindPrev={handleFindPrev}
+        onReplaceCurrent={handleReplaceCurrent}
+        onReplaceAll={handleReplaceAll}
+      />
+
+      {/* Inline Diagnostics Banner */}
+      {!diagDismissed && activeDiagnostics.length > 0 && (
+        <DiagnosticsBanner
+          issues={activeDiagnostics}
+          summaryText={diagnosticsSummary}
+          expanded={effectiveDiagExpanded}
+          onToggleExpand={handleToggleDiagnostics}
+          onJumpToLine={handleJumpToLine}
+          onDismiss={() => setDiagDismissed(true)}
+        />
+      )}
+
+      {/* Split Workspace: Mounted Editor Panes + Resizable AO3 Live Preview */}
+      <div
+        ref={splitContainerRef}
+        className={`editor-split-container${
+          isDraggingSplit ? " is-resizing" : ""
+        }${showPreview ? " has-preview" : ""}`}
+      >
+        <div className="editor-panes-column" style={editorPaneStyle}>
+          <div
+            id="editor-panel-rich"
+            role="tabpanel"
+            aria-labelledby="editor-tab-rich"
+            className={`editor-tab-panel${
+              activeMode === "rich" ? " is-active" : " is-hidden"
+            }`}
+          >
+            <RichTextEditor
+              ref={richEditorRef}
+              chapterId={chapterId}
+              html={chapterHtml}
+              proseFont={proseFont}
+              proseFontSize={proseFontSize}
+              active={activeMode === "rich"}
+              onChange={onChapterHtmlChange}
+              onCursorChange={onCursorChange}
+              onEditorReady={setRichEditorInstance}
+              onTransaction={() => setToolbarTick((n) => n + 1)}
+              onContextMenu={handleOpenContextMenu("rich")}
+            />
+          </div>
+
+          <div
+            id="editor-panel-html"
+            role="tabpanel"
+            aria-labelledby="editor-tab-html"
+            className={`editor-tab-panel${
+              activeMode === "html" ? " is-active" : " is-hidden"
+            }`}
+          >
+            <CodeEditorPane
+              ref={htmlEditorRef}
+              language="html"
+              documentKey={chapterId}
+              value={chapterHtml}
+              diagnostics={diagnostics}
+              codeFont={codeFont}
+              active={activeMode === "html"}
+              ariaLabel="Raw AO3 HTML editor"
+              onChange={onChapterHtmlChange}
+              onCursorChange={onCursorChange}
+              onOpenFindReplace={(withReplace) => {
+                setFindOpen(true);
+                setShowReplace(withReplace);
+              }}
+              onContextMenu={handleOpenContextMenu("html")}
+            />
+          </div>
+
+          <div
+            id="editor-panel-css"
+            role="tabpanel"
+            aria-labelledby="editor-tab-css"
+            className={`editor-tab-panel${
+              activeMode === "css" ? " is-active" : " is-hidden"
+            }`}
+          >
+            <CodeEditorPane
+              ref={cssEditorRef}
+              language="css"
+              documentKey={`workskin:${chapterId.split(":")[0] || "project"}`}
+              value={workSkinCss}
+              diagnostics={cssDiagnostics}
+              codeFont={codeFont}
+              active={activeMode === "css"}
+              ariaLabel="Work Skin CSS editor"
+              onChange={onWorkSkinCssChange}
+              onCursorChange={onCursorChange}
+              onOpenFindReplace={(withReplace) => {
+                setFindOpen(true);
+                setShowReplace(withReplace);
+              }}
+              onContextMenu={handleOpenContextMenu("css")}
+            />
+          </div>
+        </div>
+
+        {showPreview && (
+          <>
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize editor and AO3 preview panes"
+              aria-valuenow={splitPercent}
+              aria-valuemin={30}
+              aria-valuemax={75}
+              className="editor-split-handle"
+              onPointerDown={() => setIsDraggingSplit(true)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setSplitPercent((p) => Math.max(30, p - 3));
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setSplitPercent((p) => Math.min(75, p + 3));
+                }
+              }}
+            />
+
+            <div className="editor-preview-column">
+              <Ao3LivePreview
+                chapterTitle={chapterTitle}
+                chapterHtml={chapterHtml}
+                workSkinCss={workSkinCss}
+                initialPreviewTheme={
+                  appTheme === "paper-light" ? "default" : "reversi"
+                }
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      <ContextMenu
+        open={ctxMenu.open}
+        x={ctxMenu.x}
+        y={ctxMenu.y}
+        onClose={closeContextMenu}
+        quickActions={quickFormatActions}
+        items={contextMenuItems}
+        ariaLabel="Editor context menu"
+      />
+    </div>
+  );
+}

@@ -46,7 +46,7 @@ impl AesCipher {
         if key.len() != Self::KEY_SIZE
             || iv.len() != Self::IV_SIZE
             || ciphertext.is_empty()
-            || ciphertext.len() % Self::BLOCK_SIZE != 0
+            || !ciphertext.len().is_multiple_of(Self::BLOCK_SIZE)
         {
             return None;
         }

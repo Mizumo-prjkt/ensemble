@@ -9,7 +9,9 @@ pub type NativeCallable =
     Arc<dyn Fn(&[ScriptValue], &mut ResourceGuard) -> Result<ScriptValue, ScriptTrap> + Send + Sync>;
 
 #[derive(Clone)]
+#[derive(Default)]
 pub enum ScriptValue {
+    #[default]
     None,
     Bool(bool),
     Number(f64),
@@ -20,11 +22,6 @@ pub enum ScriptValue {
     UserFunc(Arc<FuncDefNode>),
 }
 
-impl Default for ScriptValue {
-    fn default() -> Self {
-        Self::None
-    }
-}
 
 impl fmt::Debug for ScriptValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

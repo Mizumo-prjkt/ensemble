@@ -205,12 +205,12 @@ pub fn extract_dominant_color_from_image(path: &Path) -> Option<RgbColor> {
         return Some(hsv_to_rgb(h, s.max(110), v.clamp(120, 215)));
     }
 
-    if total_count > 0 {
-        return Some(RgbColor::new(
-            (total_r / total_count) as u8,
-            (total_g / total_count) as u8,
-            (total_b / total_count) as u8,
-        ));
+    if let (Some(r), Some(g), Some(b)) = (
+        total_r.checked_div(total_count),
+        total_g.checked_div(total_count),
+        total_b.checked_div(total_count),
+    ) {
+        return Some(RgbColor::new(r as u8, g as u8, b as u8));
     }
 
     None

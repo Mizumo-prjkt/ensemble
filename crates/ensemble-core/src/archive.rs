@@ -121,7 +121,7 @@ impl ZstdArchive {
         if h4 == ZSTD_MAGIC {
             let decompressed = zstd::stream::decode_all(Cursor::new(&archive_bytes))
                 .map_err(|e| format!("Zstandard decompression failed: {}", e))?;
-            if decompressed.len() >= 4 && &decompressed[..4] == ZIP_MAGIC {
+            if decompressed.len() >= 4 && decompressed[..4] == ZIP_MAGIC {
                 return Self::extract_zip_bytes(&decompressed);
             }
             return Self::extract_tar_bytes(&decompressed);

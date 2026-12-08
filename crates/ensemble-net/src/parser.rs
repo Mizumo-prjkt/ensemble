@@ -263,11 +263,10 @@ impl Ao3Parser {
                     if !w.characters.contains(&tag_text) {
                         w.characters.push(tag_text);
                     }
-                } else if cls.contains("freeform") {
-                    if !w.tags.contains(&tag_text) {
+                } else if cls.contains("freeform")
+                    && !w.tags.contains(&tag_text) {
                         w.tags.push(tag_text);
                     }
-                }
             }
 
             if let Some(rc) = RE_REQ_RATING.captures(block) {

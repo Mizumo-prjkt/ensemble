@@ -20,6 +20,7 @@ impl AgentActivityType {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "presence" => Self::Presence,
@@ -68,7 +69,7 @@ impl Default for AgentActivityEvent {
 
 /// Sorts events chronologically and deduplicates by `id` (or identical timestamp + summary + category).
 pub fn sort_and_deduplicate_events(events: &mut Vec<AgentActivityEvent>) {
-    events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    events.sort_by_key(|a| a.timestamp);
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_tuples = std::collections::HashSet::new();
     events.retain(|ev| {

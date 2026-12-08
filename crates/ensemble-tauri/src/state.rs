@@ -1,0 +1,114 @@
+use chrono::Utc;
+use ensemble_core::{AppPaths, Chapter};
+use ensemble_mcp::{McpHandler, McpServer};
+use ensemble_net::Ao3Session;
+use ensemble_plugin_engine::PluginManager;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProjectEntry {
+    pub path: String,
+    pub title: String,
+    pub chapter_count: usize,
+    pub total_words: usize,
+    pub last_opened: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletedChapterEntry {
+    pub index: usize,
+    pub chapter: Chapter,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWidgetDescriptor {
+    pub id: String,
+    pub kind: String, // "label" | "input" | "textarea" | "button"
+    pub text: String,
+    pub value: String,
+    pub callback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWindowDescriptor {
+    pub plugin_id: String,
+    pub title: String,
+    pub visible: bool,
+    pub widgets: Vec<PluginWidgetDescriptor>,
+}
+
+pub struct AppState {
+    pub handler: Arc<McpHandler>,
+    pub mcp_server: Arc<McpServer>,
+    pub mcp_port: u16,
+    pub plugin_manager: Arc<Mutex<PluginManager>>,
+    pub plugin_windows: Arc<Mutex<BTreeMap<String, PluginWindowDescriptor>>>,
+    pub ao3_session: Arc<Mutex<Ao3Session>>,
+    pub deleted_chapters_undo: Arc<Mutex<Vec<DeletedChapterEntry>>>,
+}
+
+impl AppState {
+    pub fn new(handler: Arc<McpHandler>, mcp_server: Arc<McpServer>, mcp_port: u16) -> Self {
+        let mut plugin_manager = PluginManager::new();
+        plugin_manager.initialize_and_load_all();
+
+        Self {
+            handler,
+            mcp_server,
+            mcp_port,
+            plugin_manager: Arc::new(Mutex::new(plugin_manager)),
+            plugin_windows: Arc::new(Mutex::new(BTreeMap::new())),
+            ao3_session: Arc::new(Mutex::new(Ao3Session::new())),
+            deleted_chapters_undo: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn recent_projects_path() -> PathBuf {
+        AppPaths::app_config_dir().join("recent_projects.json")
+    }
+
+    pub fn load_recent_projects() -> Vec<RecentProjectEntry> {
+        let path = Self::recent_projects_path();
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(entries) = serde_json::from_slice::<Vec<RecentProjectEntry>>(&bytes) {
+                return entries;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn record_recent_project(path: &str, title: &str, chapter_count: usize, total_words: usize) {
+        if path.trim().is_empty() {
+            return;
+        }
+        let mut entries = Self::load_recent_projects();
+        entries.retain(|e| e.path != path);
+        entries.insert(
+            0,
+            RecentProjectEntry {
+                path: path.to_string(),
+                title: title.to_string(),
+                chapter_count,
+                total_words,
+                last_opened: Utc::now().to_rfc3339(),
+            },
+        );
+        entries.truncate(10);
+
+        let cfg_path = Self::recent_projects_path();
+        if let Some(parent) = cfg_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&entries) {
+            let _ = fs::write(cfg_path, json);
+        }
+    }
+}

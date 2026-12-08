@@ -116,7 +116,7 @@ fn test_project_archive_full_suite() {
     {
         let mut dummy = Ao3Project::new();
         let missing_report = ProjectSerializer::load_with_validation(
-            &temp_dir.path().join("does_not_exist.ao3proj"),
+            temp_dir.path().join("does_not_exist.ao3proj"),
             &mut dummy,
             None,
         );

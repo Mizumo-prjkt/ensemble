@@ -1,0 +1,386 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isTauriRuntime } from "../../lib/tauri";
+import type { ThemePreference } from "../../types/ipc";
+import { Button } from "../ui/Button";
+import { Icon } from "../ui/Icon";
+import type { PopoverMenuItem } from "../ui/PopoverMenu";
+import { SplitPillButton } from "../ui/SplitPillButton";
+import { AppMenuDropdown } from "./AppMenuDropdown";
+import { ThemeSwitcherPopover } from "./ThemeSwitcherPopover";
+
+const appIconUrl = new URL("../../assets/icon.png", import.meta.url).href;
+
+export interface TitlebarProps {
+  projectTitle?: string;
+  chapterTitle?: string;
+  hasProject: boolean;
+  isDirty?: boolean;
+  isSaving?: boolean;
+  isDarkMode: boolean;
+  activeThemePreference: ThemePreference;
+  materialYouAccentHex?: string;
+  previewOpen?: boolean;
+  diagnosticErrors?: number;
+  diagnosticWarnings?: number;
+  diagnosticsOpen?: boolean;
+  backLabel?: string;
+  rightExtra?: ReactNode;
+  onBack?: () => void;
+  onProjectSwitcherClick?: () => void;
+  onSaveProject: () => void;
+  onTogglePreview?: () => void;
+  onCopyAo3Html?: () => void;
+  copyAo3MenuItems?: PopoverMenuItem[];
+  onToggleDiagnostics?: () => void;
+  onSelectThemePreference: (pref: ThemePreference) => void;
+  onNewProject: () => void;
+  onOpenProject: () => void;
+  onSaveAs?: () => void;
+  onOpenProperties?: () => void;
+  onOpenAo3Import?: () => void;
+  onOpenLore?: () => void;
+  onOpenTaskManager?: () => void;
+  onOpenMarketplace?: () => void;
+  onOpenSettings: () => void;
+  onOpenHelp?: () => void;
+  onReturnToWelcome?: () => void;
+}
+
+export function Titlebar({
+  projectTitle,
+  chapterTitle,
+  hasProject,
+  isDirty = false,
+  isSaving = false,
+  isDarkMode,
+  activeThemePreference,
+  materialYouAccentHex,
+  previewOpen = false,
+  diagnosticErrors = 0,
+  diagnosticWarnings = 0,
+  diagnosticsOpen = false,
+  backLabel,
+  rightExtra,
+  onBack,
+  onProjectSwitcherClick,
+  onSaveProject,
+  onTogglePreview,
+  onCopyAo3Html,
+  copyAo3MenuItems,
+  onToggleDiagnostics,
+  onSelectThemePreference,
+  onNewProject,
+  onOpenProject,
+  onSaveAs,
+  onOpenProperties,
+  onOpenAo3Import,
+  onOpenLore,
+  onOpenTaskManager,
+  onOpenMarketplace,
+  onOpenSettings,
+  onOpenHelp,
+  onReturnToWelcome,
+}: TitlebarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const themeBtnRef = useRef<HTMLButtonElement>(null);
+
+  const inTauri = isTauriRuntime();
+
+  useEffect(() => {
+    if (!inTauri) return;
+    let active = true;
+    const win = getCurrentWindow();
+
+    win
+      .isMaximized()
+      .then((max) => {
+        if (active) setIsMaximized(max);
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    win
+      .onResized(() => {
+        win
+          .isMaximized()
+          .then((max) => {
+            if (active) setIsMaximized(max);
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [inTauri]);
+
+  const handleDragDoubleClick = () => {
+    if (!inTauri) return;
+    getCurrentWindow()
+      .toggleMaximize()
+      .catch(() => {});
+  };
+
+  const handleMinimize = () => {
+    if (!inTauri) return;
+    getCurrentWindow()
+      .minimize()
+      .catch(() => {});
+  };
+
+  const handleMaximize = () => {
+    if (!inTauri) return;
+    getCurrentWindow()
+      .toggleMaximize()
+      .catch(() => {});
+  };
+
+  const handleClose = () => {
+    if (!inTauri) return;
+    getCurrentWindow()
+      .close()
+      .catch(() => {});
+  };
+
+  const totalProblems = diagnosticErrors + diagnosticWarnings;
+  const diagnosticTone =
+    diagnosticErrors > 0 ? "danger" : diagnosticWarnings > 0 ? "warning" : "success";
+  const diagnosticIcon =
+    diagnosticErrors > 0 ? "error" : diagnosticWarnings > 0 ? "warning" : "check_circle";
+  const diagnosticLabel =
+    totalProblems === 0
+      ? "0 Problems"
+      : diagnosticErrors > 0
+        ? `${diagnosticErrors} ${diagnosticErrors === 1 ? "Error" : "Errors"}${diagnosticWarnings > 0 ? `, ${diagnosticWarnings}W` : ""}`
+        : `${diagnosticWarnings} ${diagnosticWarnings === 1 ? "Warning" : "Warnings"}`;
+
+  const resolvedCopyItems: PopoverMenuItem[] = copyAo3MenuItems ?? [
+    {
+      id: "copy-ao3-chapter",
+      label: "Copy Sanitized AO3 HTML",
+      icon: "content_copy",
+      onSelect: () => onCopyAo3Html?.(),
+    },
+  ];
+
+  const pillLabel = hasProject ? `${projectTitle || "Untitled Work"}.ao3proj` : "Ensemble";
+
+  return (
+    <header className="titlebar titlebar-chrome">
+      <div className="titlebar__left">
+        <div className="titlebar__menu-anchor">
+          <Button
+            ref={menuBtnRef}
+            variant="icon"
+            size="sm"
+            icon="menu"
+            className="titlebar__icon-btn"
+            aria-label="Open application menu"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => {
+              setThemeOpen(false);
+              setMenuOpen((prev) => !prev);
+            }}
+          />
+          <AppMenuDropdown
+            open={menuOpen}
+            onClose={() => setMenuOpen(false)}
+            anchorRef={menuBtnRef}
+            hasProject={hasProject}
+            onNewProject={onNewProject}
+            onOpenProject={onOpenProject}
+            onSaveProject={onSaveProject}
+            onSaveAs={onSaveAs}
+            onOpenProperties={onOpenProperties}
+            onOpenAo3Import={onOpenAo3Import}
+            onOpenLore={onOpenLore}
+            onOpenTaskManager={onOpenTaskManager}
+            onOpenMarketplace={onOpenMarketplace}
+            onOpenSettings={onOpenSettings}
+            onOpenHelp={onOpenHelp}
+            onReturnToWelcome={onReturnToWelcome}
+          />
+        </div>
+
+        <img
+          src={appIconUrl}
+          alt="Ensemble"
+          width={22}
+          height={22}
+          className="titlebar__app-icon"
+          draggable={false}
+        />
+
+        {backLabel && onBack ? (
+          <Button
+            variant="text"
+            size="sm"
+            icon="arrow_back"
+            className="titlebar__back-btn"
+            onClick={onBack}
+          >
+            {backLabel}
+          </Button>
+        ) : (
+          <button
+            type="button"
+            className={`titlebar__project-pill${hasProject ? "" : " is-brand-only"}`}
+            onClick={onProjectSwitcherClick ?? onOpenProject}
+            aria-label={hasProject ? `Active project ${pillLabel}` : "Open recent project"}
+          >
+            <span className="titlebar__project-name">{pillLabel}</span>
+            {hasProject && isDirty && (
+              <span
+                className="titlebar__dirty-dot"
+                title="Unsaved changes"
+                aria-label="Unsaved changes"
+              />
+            )}
+            <Icon name="keyboard_arrow_down" size={15} className="titlebar__project-caret" />
+          </button>
+        )}
+
+        {hasProject && (
+          <Button
+            variant="icon"
+            size="sm"
+            icon="save"
+            active={isDirty}
+            disabled={isSaving}
+            className={`titlebar__save-btn${isDirty ? " is-dirty" : ""}`}
+            aria-label={isSaving ? "Saving project" : isDirty ? "Save unsaved changes" : "Save project"}
+            title="Save Project (Ctrl+S)"
+            onClick={onSaveProject}
+          />
+        )}
+      </div>
+
+      <div
+        className="titlebar__center"
+        data-tauri-drag-region={inTauri ? true : undefined}
+        onDoubleClick={handleDragDoubleClick}
+      >
+        {chapterTitle && (
+          <span
+            className="titlebar__chapter-title"
+            data-tauri-drag-region={inTauri ? true : undefined}
+          >
+            {chapterTitle}
+          </span>
+        )}
+      </div>
+
+      <div className="titlebar__right">
+        {onTogglePreview && (
+          <Button
+            variant="tonal"
+            size="sm"
+            icon="visibility"
+            active={previewOpen}
+            aria-pressed={previewOpen}
+            className={`titlebar__preview-btn${previewOpen ? " is-active" : ""}`}
+            onClick={onTogglePreview}
+          >
+            Preview
+          </Button>
+        )}
+
+        {onCopyAo3Html && (
+          <SplitPillButton
+            label="Copy AO3 HTML"
+            icon="content_copy"
+            variant="tonal"
+            size="sm"
+            align="right"
+            onPrimaryClick={onCopyAo3Html}
+            items={resolvedCopyItems}
+            footer="Sanitizer: AO3 Strict Mode"
+            menuAriaLabel="AO3 HTML export options"
+            chevronAriaLabel="More AO3 HTML copy options"
+          />
+        )}
+
+        {onToggleDiagnostics && (
+          <button
+            type="button"
+            className={`titlebar__diag-chip is-${diagnosticTone}${diagnosticsOpen ? " is-open" : ""}`}
+            aria-pressed={diagnosticsOpen}
+            onClick={onToggleDiagnostics}
+            aria-label={`AO3 HTML diagnostics: ${diagnosticLabel}`}
+          >
+            <Icon name={diagnosticIcon} size={14} />
+            <span>{diagnosticLabel}</span>
+          </button>
+        )}
+
+        {rightExtra}
+
+        <div className="titlebar__theme-anchor">
+          <Button
+            ref={themeBtnRef}
+            variant="icon"
+            size="sm"
+            icon={isDarkMode ? "dark_mode" : "light_mode"}
+            iconSize={17}
+            className="titlebar__icon-btn"
+            aria-label="Switch appearance theme"
+            aria-haspopup="dialog"
+            aria-expanded={themeOpen}
+            onClick={() => {
+              setMenuOpen(false);
+              setThemeOpen((prev) => !prev);
+            }}
+          />
+          <ThemeSwitcherPopover
+            open={themeOpen}
+            onClose={() => setThemeOpen(false)}
+            anchorRef={themeBtnRef}
+            activePreference={activeThemePreference}
+            onSelectPreference={onSelectThemePreference}
+            materialYouAccentHex={materialYouAccentHex}
+          />
+        </div>
+
+        <span className="titlebar__divider" aria-hidden="true" />
+
+        <div className="titlebar__win-controls">
+          <button
+            type="button"
+            className="titlebar__win-btn"
+            aria-label="Minimize window"
+            onClick={handleMinimize}
+          >
+            <Icon name="minimize" size={16} />
+          </button>
+          <button
+            type="button"
+            className="titlebar__win-btn"
+            aria-label={isMaximized ? "Restore window" : "Maximize window"}
+            onClick={handleMaximize}
+          >
+            <Icon name={isMaximized ? "filter_none" : "crop_square"} size={14} />
+          </button>
+          <button
+            type="button"
+            className="titlebar__win-btn is-close"
+            aria-label="Close window"
+            onClick={handleClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}
