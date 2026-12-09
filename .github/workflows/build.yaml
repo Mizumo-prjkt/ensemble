@@ -124,6 +124,19 @@ jobs:
         if: steps.check_variant.outputs.should_run == 'true'
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        if: steps.check_variant.outputs.should_run == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        if: steps.check_variant.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
       - name: Setup Rust Toolchain
         if: steps.check_variant.outputs.should_run == 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -348,7 +361,7 @@ jobs:
               case "$FNAME" in
                 *.AppImage) DESC="Linux AppImage (Standalone Executable)" ;;
                 *linux*.tar.gz) DESC="Linux Portable Archive" ;;
-                *windows*.zip) DESC="Windows Portable (Bundled Qt)" ;;
+                *windows*.zip) DESC="Windows Portable Archive" ;;
                 *setup*.exe) DESC="Windows Installer (Inno Setup)" ;;
                 ensemble-*) DESC="Linux Raw Binary" ;;
                 SHA256SUMS) DESC="Verification Checksums" ;;

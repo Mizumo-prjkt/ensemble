@@ -346,11 +346,21 @@ class EnsembleBuilder:
             self.log("[ERROR] Neither pnpm nor npm was found in PATH; cannot build frontend assets.")
             return 1
 
-        pkg_name = Path(pkg_mgr).name.lower()
+        pkg_path = Path(pkg_mgr)
+        pkg_name = pkg_path.name.lower()
+        is_pnpm = pkg_path.stem.lower() == "pnpm"
         node_modules = REPO_ROOT / "node_modules"
         if not node_modules.exists():
             self.log(f"[FRONTEND] node_modules not found; installing frontend dependencies via {pkg_name}...")
-            install_cmd = [pkg_mgr, "install", "--frozen-lockfile"] if pkg_name.startswith("pnpm") else [pkg_mgr, "ci"]
+            if is_pnpm:
+                has_lock = (REPO_ROOT / "pnpm-lock.yaml").exists()
+                install_cmd = [pkg_mgr, "install", "--frozen-lockfile"] if has_lock else [pkg_mgr, "install"]
+            else:
+                has_npm_lock = (
+                    (REPO_ROOT / "package-lock.json").exists()
+                    or (REPO_ROOT / "npm-shrinkwrap.json").exists()
+                )
+                install_cmd = [pkg_mgr, "ci"] if has_npm_lock else [pkg_mgr, "install", "--no-audit", "--no-fund"]
             ret = self.run_cmd(install_cmd)
             if ret != 0:
                 return ret
