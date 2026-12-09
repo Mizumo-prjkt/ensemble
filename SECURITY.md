@@ -4,10 +4,10 @@
 
 These versions are actively maintained with security patches, dependency audits, and stability fixes:
 
-| Versions | Status | EOL          |
-|----------|--------|--------------|
-| 1.2.x    | Active | March 2027   |
-| 1.1.x    | Active | January 2027 |
+| Versions | Status         | EOL          |
+|----------|----------------|--------------|
+| 1.2.x    | Active         | March 2027   |
+| 1.1.x    | Deprecating    | January 2027 |
 
 ---
 
