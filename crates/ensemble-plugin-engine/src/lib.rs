@@ -21,7 +21,7 @@ pub use manager::{
 pub use parser::{AstNode, BlockNode, DecoratorNode, FuncDefNode, ScriptParser};
 pub use permissions::{
     analyze_url_security, format_link_as_character_ids, PluginPermissions, PluginScanReport,
-    PluginScanner, SuspiciousCharInfo, UrlSecurityAnalysis,
+    PluginScanner, PluginStaticSecurityAudit, SuspiciousCharInfo, UrlSecurityAnalysis,
 };
 pub use sandbox::{
     ChapterSummary, PluginActionType, PluginHostContext, PluginPendingAction, PluginSandbox,

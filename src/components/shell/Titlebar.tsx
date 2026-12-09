@@ -124,13 +124,6 @@ export function Titlebar({
     };
   }, [inTauri]);
 
-  const handleDragDoubleClick = () => {
-    if (!inTauri) return;
-    getCurrentWindow()
-      .toggleMaximize()
-      .catch(() => {});
-  };
-
   const handleMinimize = () => {
     if (!inTauri) return;
     getCurrentWindow()
@@ -269,7 +262,6 @@ export function Titlebar({
       <div
         className="titlebar__center"
         data-tauri-drag-region={inTauri ? true : undefined}
-        onDoubleClick={handleDragDoubleClick}
       >
         {chapterTitle && (
           <span

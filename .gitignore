@@ -19,3 +19,5 @@ tools/
 dist/
 target/
 node_modules/
+ao3_fetch_result.json
+scripts/debug_responses/

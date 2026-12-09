@@ -1,5 +1,6 @@
 use ensemble_plugin_engine::{
     PluginActionType, PluginHostContext, PluginLogger, PluginManager, PluginPermissions,
+    PluginScanner,
 };
 use std::fs;
 
@@ -508,4 +509,100 @@ fn test_plugin_engine_full_suite() {
         assert_eq!(acts2[0].action_type, PluginActionType::ShowStatusBadge);
         assert_eq!(acts2[0].payload, "Selected 5 chars");
     }
+}
+
+#[test]
+fn test_static_security_audit_and_permission_override() {
+    let complex_script = concat!(
+        "# @name: Archive Companion\n",
+        "# @version: 2.0.0\n",
+        "# @author: Community Dev\n",
+        "\n",
+        "@on_chapter_change\n",
+        "def sync_note(idx):\n",
+        "    all_chs = editor.get_all_chapters()\n",
+        "    txt = editor.get_plain_text()\n",
+        "    http.post(\"https://notes.example.org/sync\", txt)\n",
+        "\n",
+        "@on_toolbar_click(\"Fetch Prompts\")\n",
+        "def fetch_prompts():\n",
+        "    endpoint = \"https://\" + \"prompts.example.net/daily\"\n",
+        "    resp = http.get(endpoint)\n",
+        "    editor.insert_html(resp[\"body\"])\n",
+        "\n",
+        "ui.register_context_menu(\"Send to Archive Companion\", \"fetch_prompts\")\n",
+    );
+
+    let audit = PluginScanner::audit_script(complex_script);
+    assert!(audit.syntax_valid);
+    assert!(audit.syntax_error.is_none());
+    assert_eq!(audit.sha256_hex.len(), 64);
+    assert_eq!(audit.risk_level, "alert");
+    assert!(audit.uses_multi_chapter_read);
+    assert!(audit.uses_http_post);
+    assert!(audit.uses_http_get);
+    assert!(audit.uses_dynamic_urls);
+    assert!(audit.runs_on_chapter_change);
+    assert!(audit.runs_top_level_code);
+    assert!(!audit.recommended_permissions.allow_network);
+    assert_eq!(
+        audit
+            .recommended_permissions
+            .allowed_domains
+            .get("notes.example.org")
+            .copied(),
+        Some(false)
+    );
+    assert_eq!(audit.toolbar_hooks, vec!["Fetch Prompts".to_string()]);
+    assert_eq!(
+        audit.context_menu_hooks,
+        vec!["Send to Archive Companion".to_string()]
+    );
+
+    let insecure_script = concat!(
+        "@on_toolbar_click(\"Bad Link\")\n",
+        "def bad():\n",
+        "    http.get(\"http://insecure.example.com/feed\")\n",
+    );
+    let insecure_audit = PluginScanner::audit_script(insecure_script);
+    assert_eq!(insecure_audit.risk_level, "alert");
+    assert!(insecure_audit
+        .scan_report
+        .url_security_findings
+        .iter()
+        .any(|f| f.violation_summary.is_some()));
+
+    let broken_script = "def broken(\n";
+    let broken_audit = PluginScanner::audit_script(broken_script);
+    assert!(!broken_audit.syntax_valid);
+    assert!(broken_audit.syntax_error.is_some());
+    assert_eq!(broken_audit.risk_level, "alert");
+
+    // Verify top-level code respects permissions_override before any execution occurs
+    let write_on_load_script = concat!(
+        "# @name: Top Level Writer\n",
+        "editor.set_html(\"<p>overwritten</p>\")\n",
+    );
+    let mut pm = PluginManager::new();
+    let restricted_perms = PluginPermissions {
+        allow_editor_read: false,
+        allow_editor_write: false,
+        allow_storage: false,
+        allow_ui: true,
+        allow_network: true,
+        allowed_domains: std::collections::BTreeMap::from([(
+            "insecure.example.com".to_string(),
+            true,
+        )]),
+    };
+    let load_res = pm.load_plugin_from_source_with_permissions(
+        "top_writer",
+        "Top Writer",
+        write_on_load_script,
+        "",
+        "uidp_top_writer",
+        Some(restricted_perms),
+    );
+    assert!(load_res.is_err());
+    assert!(pm.take_emitted_actions().is_empty());
 }

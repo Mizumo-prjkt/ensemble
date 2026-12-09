@@ -280,6 +280,14 @@ impl PluginManager {
     }
 
     pub fn load_plugin_from_file(&mut self, file_path: &Path) -> Result<(), String> {
+        self.load_plugin_from_file_with_permissions(file_path, None)
+    }
+
+    pub fn load_plugin_from_file_with_permissions(
+        &mut self,
+        file_path: &Path,
+        permissions_override: Option<PluginPermissions>,
+    ) -> Result<(), String> {
         let content = fs::read_to_string(file_path)
             .map_err(|e| format!("Cannot open plugin file: {}", e))?;
 
@@ -308,12 +316,13 @@ impl PluginManager {
         };
 
         let secret = self.get_or_create_secret_uidp(&plugin_id);
-        self.load_plugin_from_source(
+        self.load_plugin_from_source_with_permissions(
             &plugin_id,
             &plugin_id,
             &content,
             &final_path.to_string_lossy(),
             &secret,
+            permissions_override,
         )
     }
 
@@ -324,6 +333,25 @@ impl PluginManager {
         source_code: &str,
         file_path: &str,
         secret_uidp_override: &str,
+    ) -> Result<(), String> {
+        self.load_plugin_from_source_with_permissions(
+            plugin_id,
+            name,
+            source_code,
+            file_path,
+            secret_uidp_override,
+            None,
+        )
+    }
+
+    pub fn load_plugin_from_source_with_permissions(
+        &mut self,
+        plugin_id: &str,
+        name: &str,
+        source_code: &str,
+        file_path: &str,
+        secret_uidp_override: &str,
+        permissions_override: Option<PluginPermissions>,
     ) -> Result<(), String> {
         let mut meta = Self::parse_header_metadata(source_code, plugin_id, file_path);
         if meta.name == plugin_id && !name.is_empty() {
@@ -338,7 +366,29 @@ impl PluginManager {
                 .or_insert(false);
         }
 
-        if let Some(existing) = self.instances.get(plugin_id) {
+        if let Some(mut custom_perms) = permissions_override {
+            for d in &meta.scan_report.detected_domains {
+                custom_perms
+                    .allowed_domains
+                    .entry(d.clone())
+                    .or_insert(false);
+            }
+            for finding in &meta.scan_report.url_security_findings {
+                if finding.violation_summary.is_some() {
+                    if !finding.parsed_host.is_empty() {
+                        custom_perms
+                            .allowed_domains
+                            .insert(finding.parsed_host.to_lowercase(), false);
+                    }
+                    if !finding.raw_host.is_empty() {
+                        custom_perms
+                            .allowed_domains
+                            .insert(finding.raw_host.to_lowercase(), false);
+                    }
+                }
+            }
+            meta.permissions = custom_perms;
+        } else if let Some(existing) = self.instances.get(plugin_id) {
             let mut merged = existing.meta.permissions.clone();
             for d in &meta.scan_report.detected_domains {
                 merged.allowed_domains.entry(d.clone()).or_insert(false);
@@ -878,7 +928,7 @@ impl PluginManager {
         }
     }
 
-    fn parse_header_metadata(
+    pub fn parse_header_metadata(
         source_code: &str,
         fallback_id: &str,
         file_path: &str,

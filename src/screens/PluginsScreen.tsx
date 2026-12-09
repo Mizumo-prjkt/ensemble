@@ -9,14 +9,17 @@ import {
   type KeyboardEvent,
 } from "react";
 import { api, openPluginFileDialog } from "../lib/tauri";
-import type {
-  PluginExecutionResultDto,
-  PluginInfoDto,
-  PluginInstallProgressEvent,
-  PluginPermissionScopeDto,
-  PluginWindowDescriptorDto,
-  SamplePluginCatalogItemDto,
+import {
+  type PluginPermissionsDto,
+  type PluginSecurityReviewDto,
+  type PluginExecutionResultDto,
+  type PluginInfoDto,
+  type PluginInstallProgressEvent,
+  type PluginPermissionScopeDto,
+  type PluginWindowDescriptorDto,
+  type SamplePluginCatalogItemDto,
 } from "../types/ipc";
+import { PluginSecurityReviewModal } from "../components/plugins/PluginSecurityReviewModal";
 import { PluginWindowModal } from "../components/plugins/PluginWindowModal";
 import { Button } from "../components/ui/Button";
 import { ContextualPillPopover } from "../components/ui/ContextualPillPopover";
@@ -58,6 +61,11 @@ interface InstallProgressState {
   percent: number;
   stage: string;
 }
+
+type SecurityReviewRequest =
+  | { mode: "install"; sourceKind: "local"; path: string }
+  | { mode: "install"; sourceKind: "sample"; pluginId: string }
+  | { mode: "edit"; pluginId: string };
 
 function getScopeIcon(kind: PluginPermissionScopeDto["kind"]): string {
   switch (kind) {
@@ -136,6 +144,12 @@ export function PluginsScreen({
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressState>>({});
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
   const [localWindow, setLocalWindow] = useState<PluginWindowDescriptorDto | null>(null);
+
+  const [reviewRequest, setReviewRequest] = useState<SecurityReviewRequest | null>(null);
+  const [reviewData, setReviewData] = useState<PluginSecurityReviewDto | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -240,28 +254,51 @@ export function PluginsScreen({
   const activeInstallCount = Object.keys(installingMap).length;
   const quarantinedCount = quarantinedPlugins.length;
 
+  const openSecurityReview = useCallback(async (req: SecurityReviewRequest) => {
+    setReviewRequest(req);
+    setReviewData(null);
+    setReviewError(null);
+    setReviewLoading(true);
+    try {
+      const inspection =
+        req.mode === "install"
+          ? req.sourceKind === "local"
+            ? await api.inspectLocalPlugin(req.path)
+            : await api.inspectSamplePlugin(req.pluginId)
+          : await api.inspectInstalledPlugin(req.pluginId);
+      setReviewData(inspection);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setReviewError(message || "Could not inspect this plugin script.");
+    } finally {
+      setReviewLoading(false);
+    }
+  }, []);
+
+  const closeSecurityReview = useCallback(() => {
+    if (reviewSubmitting) return;
+    setReviewRequest(null);
+    setReviewData(null);
+    setReviewError(null);
+  }, [reviewSubmitting]);
+
   const handleInstallLocal = async () => {
     try {
       const filePath = await openPluginFileDialog();
       if (!filePath) {
         return;
       }
-      setSyncing(true);
-      const updated = await api.installLocalPlugin(filePath);
-      setPlugins(updated);
-      onPluginsChanged?.(updated);
-      const refreshedCatalog = await api.listSamplePluginCatalog();
-      setCatalog(refreshedCatalog);
-      notify(`Installed local plugin from ${filePath}`, "success");
+      await openSecurityReview({ mode: "install", sourceKind: "local", path: filePath });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      notify(`Local plugin install failed: ${message}`, "danger");
-    } finally {
-      setSyncing(false);
+      notify(`Could not open plugin file: ${message}`, "danger");
     }
   };
 
-  const handleInstallSample = async (pluginId: string) => {
+  const executeSampleInstall = async (
+    pluginId: string,
+    permissions?: PluginPermissionsDto,
+  ) => {
     if (installingMap[pluginId]) return;
 
     setInstallingMap((prev) => ({
@@ -297,6 +334,7 @@ export function PluginsScreen({
             });
           }
         },
+        permissions,
       );
 
       setPlugins(updated);
@@ -314,6 +352,40 @@ export function PluginsScreen({
         delete next[pluginId];
         return next;
       });
+    }
+  };
+
+  const handleConfirmSecurityReview = async (permissions: PluginPermissionsDto) => {
+    if (!reviewRequest) return;
+    setReviewSubmitting(true);
+    try {
+      if (reviewRequest.mode === "install" && reviewRequest.sourceKind === "local") {
+        const updated = await api.installLocalPlugin(reviewRequest.path, permissions);
+        setPlugins(updated);
+        onPluginsChanged?.(updated);
+        const refreshedCatalog = await api.listSamplePluginCatalog();
+        setCatalog(refreshedCatalog);
+        notify(`Installed ${reviewData?.name ?? reviewRequest.path}`, "success");
+      } else if (reviewRequest.mode === "install" && reviewRequest.sourceKind === "sample") {
+        await executeSampleInstall(reviewRequest.pluginId, permissions);
+      } else if (reviewRequest.mode === "edit") {
+        const updated = await api.updatePluginPermissions(reviewRequest.pluginId, permissions);
+        setPlugins(updated);
+        onPluginsChanged?.(updated);
+        notify(
+          `Updated sandbox permissions for ${reviewData?.name ?? reviewRequest.pluginId}.`,
+          "success",
+        );
+      }
+      setReviewRequest(null);
+      setReviewData(null);
+      setReviewError(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setReviewError(message);
+      notify(message, "danger");
+    } finally {
+      setReviewSubmitting(false);
     }
   };
 
@@ -908,18 +980,29 @@ export function PluginsScreen({
                                     variant="tonal"
                                     size="sm"
                                     align="right"
-                                    onPrimaryClick={() => void handleInstallSample(item.id)}
+                                    onPrimaryClick={() =>
+                                      void openSecurityReview({
+                                        mode: "install",
+                                        sourceKind: "sample",
+                                        pluginId: item.id,
+                                      })
+                                    }
                                     items={[
                                       {
                                         id: `${item.id}-install-sample`,
-                                        label: "Install Bundled Sample",
-                                        icon: "download",
-                                        onSelect: () => void handleInstallSample(item.id),
+                                        label: "Review & Install Sample",
+                                        icon: "verified_user",
+                                        onSelect: () =>
+                                          void openSecurityReview({
+                                            mode: "install",
+                                            sourceKind: "sample",
+                                            pluginId: item.id,
+                                          }),
                                       },
                                       {
                                         id: `${item.id}-review-security`,
-                                        label: "Review Sandbox Policy",
-                                        icon: "verified_user",
+                                        label: "View Global Sandbox Policy",
+                                        icon: "shield",
                                         onSelect: () => setActiveTab("security"),
                                       },
                                     ]}
@@ -1106,6 +1189,21 @@ export function PluginsScreen({
                               <Button
                                 variant="outlined"
                                 size="sm"
+                                icon="verified_user"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void openSecurityReview({
+                                    mode: "edit",
+                                    pluginId: plugin.id,
+                                  })
+                                }
+                              >
+                                Permissions
+                              </Button>
+
+                              <Button
+                                variant="outlined"
+                                size="sm"
                                 icon="delete"
                                 className="plugins-danger-btn"
                                 disabled={isBusy}
@@ -1164,10 +1262,25 @@ export function PluginsScreen({
                           <li key={`perm-${plugin.id}`} className="security-perm-item">
                             <div className="security-perm-item__top">
                               <span className="security-perm-item__name">{plugin.name}</span>
-                              <span className="security-perm-item__meta">
-                                Peak {formatMemoryBytes(plugin.peakMemoryBytes)} / 64 MB ·{" "}
-                                {plugin.enabled ? "Enabled" : "Disabled"}
-                              </span>
+                              <div className="security-perm-item__right">
+                                <span className="security-perm-item__meta">
+                                  Peak {formatMemoryBytes(plugin.peakMemoryBytes)} / 64 MB ·{" "}
+                                  {plugin.enabled ? "Enabled" : "Disabled"}
+                                </span>
+                                <Button
+                                  variant="text"
+                                  size="sm"
+                                  icon="verified_user"
+                                  onClick={() =>
+                                    void openSecurityReview({
+                                      mode: "edit",
+                                      pluginId: plugin.id,
+                                    })
+                                  }
+                                >
+                                  Review
+                                </Button>
+                              </div>
                             </div>
                             <div className="plugin-card__scopes">
                               {plugin.scopes.map((scope) => (
@@ -1314,6 +1427,22 @@ export function PluginsScreen({
           )}
         </div>
       </div>
+
+      <PluginSecurityReviewModal
+        open={reviewRequest !== null}
+        mode={reviewRequest?.mode ?? "install"}
+        review={reviewData}
+        loading={reviewLoading}
+        error={reviewError}
+        submitting={reviewSubmitting}
+        onRetry={() => {
+          if (reviewRequest) {
+            void openSecurityReview(reviewRequest);
+          }
+        }}
+        onClose={closeSecurityReview}
+        onConfirm={(perms) => void handleConfirmSecurityReview(perms)}
+      />
 
       {!onOpenPluginWindow && (
         <PluginWindowModal

@@ -30,7 +30,12 @@ import { CodeEditorPane, type CodeEditorPaneHandle } from "./CodeEditorPane";
 import { FormattingToolbar } from "./FormattingToolbar";
 import { DiagnosticsBanner } from "./DiagnosticsBanner";
 import { FindReplaceBar } from "./FindReplaceBar";
-import { Ao3LivePreview } from "./Ao3LivePreview";
+import {
+  Ao3LivePreview,
+  type Ao3LivePreviewHandle,
+  type EditorSyncAnchor,
+  type PreviewScrollPayload,
+} from "./Ao3LivePreview";
 
 export interface EditorWorkspaceProps {
   chapterId: string;
@@ -84,7 +89,6 @@ export function EditorWorkspace({
   showPreview,
   diagnostics,
   cssDiagnostics = [],
-  diagnosticsSummary,
   diagnosticsExpanded,
   proseFont,
   codeFont,
@@ -111,19 +115,23 @@ export function EditorWorkspace({
   const richEditorRef = useRef<RichTextEditorHandle | null>(null);
   const htmlEditorRef = useRef<CodeEditorPaneHandle | null>(null);
   const cssEditorRef = useRef<CodeEditorPaneHandle | null>(null);
+  const previewPaneRef = useRef<HTMLDivElement | null>(null);
+  const previewHandleRef = useRef<Ao3LivePreviewHandle | null>(null);
   const tabButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const syncSeqRef = useRef(0);
 
   const [richEditorInstance, setRichEditorInstance] = useState<Editor | null>(
     null,
   );
   const [, setToolbarTick] = useState(0);
   const [internalDiagExpanded, setInternalDiagExpanded] = useState(false);
-  const [diagDismissed, setDiagDismissed] = useState(false);
 
   const [findOpen, setFindOpen] = useState(false);
   const [showReplace, setShowReplace] = useState(false);
   const [splitPercent, setSplitPercent] = useState(56);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [syncEnabled, setSyncEnabled] = useState(true);
+  const [syncAnchor, setSyncAnchor] = useState<EditorSyncAnchor | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{
     open: boolean;
     x: number;
@@ -573,14 +581,6 @@ export function EditorWorkspace({
   ]);
 
   const effectiveDiagExpanded = diagnosticsExpanded ?? internalDiagExpanded;
-  const activeDiagnostics =
-    activeMode === "css" ? cssDiagnostics : diagnostics;
-
-  useEffect(() => {
-    if (activeDiagnostics.length > 0) {
-      setDiagDismissed(false);
-    }
-  }, [activeDiagnostics.length]);
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
@@ -590,6 +590,13 @@ export function EditorWorkspace({
 
       if (key === "f") {
         event.preventDefault();
+        if (
+          showPreview &&
+          previewPaneRef.current?.contains(document.activeElement)
+        ) {
+          previewHandleRef.current?.openFind();
+          return;
+        }
         setFindOpen(true);
         setShowReplace(false);
       } else if (key === "r" || key === "h") {
@@ -610,7 +617,7 @@ export function EditorWorkspace({
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [onModeChange]);
+  }, [onModeChange, showPreview]);
 
   useEffect(() => {
     if (!isDraggingSplit) return;
@@ -729,21 +736,52 @@ export function EditorWorkspace({
     tabButtonRefs.current[nextIndex]?.focus();
   };
 
-  const handleJumpToLine = useCallback(
-    (line: number, col = 1) => {
-      if (activeMode === "css") {
-        cssEditorRef.current?.jumpToLine(line, col);
-        return;
-      }
-      if (activeMode !== "html") {
-        onModeChange("html");
+  const handleJumpToDiagnostic = useCallback(
+    (target: "html" | "css", line: number, col = 1) => {
+      if (activeMode !== target) {
+        onModeChange(target);
       }
       window.setTimeout(() => {
-        htmlEditorRef.current?.jumpToLine(line, col);
+        if (target === "css") {
+          cssEditorRef.current?.jumpToLine(line, col);
+        } else {
+          htmlEditorRef.current?.jumpToLine(line, col);
+        }
       }, 0);
     },
     [activeMode, onModeChange],
   );
+
+  const handleEditorSyncAnchor = useCallback(
+    (anchor: Omit<EditorSyncAnchor, "seq">) => {
+      if (!syncEnabled || !showPreview) return;
+      if (anchor.source !== activeMode) return;
+      syncSeqRef.current += 1;
+      setSyncAnchor({ ...anchor, seq: syncSeqRef.current });
+    },
+    [activeMode, showPreview, syncEnabled],
+  );
+
+  const handlePreviewScrollSync = useCallback(
+    (payload: PreviewScrollPayload) => {
+      if (!syncEnabled) return;
+      if (activeMode === "rich") {
+        richEditorRef.current?.scrollToBlock(payload.blockIndex, payload.ratio);
+      } else if (activeMode === "html") {
+        htmlEditorRef.current?.scrollToLine(payload.line, payload.ratio);
+      }
+    },
+    [activeMode, syncEnabled],
+  );
+
+  const handleCloseDiagnostics = useCallback(() => {
+    if (!effectiveDiagExpanded) return;
+    if (onToggleDiagnosticsExpanded) {
+      onToggleDiagnosticsExpanded();
+    } else {
+      setInternalDiagExpanded(false);
+    }
+  }, [effectiveDiagExpanded, onToggleDiagnosticsExpanded]);
 
   const handleAddCustomWorkSkinClass = useCallback(
     (className: string, mode: "span" | "div") => {
@@ -758,13 +796,12 @@ export function EditorWorkspace({
     [workSkinCss, onWorkSkinCssChange],
   );
 
-  const handleToggleDiagnostics = () => {
-    if (onToggleDiagnosticsExpanded) {
-      onToggleDiagnosticsExpanded();
-    } else {
-      setInternalDiagExpanded((prev) => !prev);
-    }
-  };
+  const activeModeLabel =
+    activeMode === "rich"
+      ? "Rich Text"
+      : activeMode === "html"
+        ? "Raw HTML"
+        : "Work Skin CSS";
 
   const editorPaneStyle = showPreview
     ? { flexBasis: `${splitPercent}%`, flexGrow: 0, flexShrink: 0 }
@@ -884,17 +921,14 @@ export function EditorWorkspace({
         onReplaceAll={handleReplaceAll}
       />
 
-      {/* Inline Diagnostics Banner */}
-      {!diagDismissed && activeDiagnostics.length > 0 && (
-        <DiagnosticsBanner
-          issues={activeDiagnostics}
-          summaryText={diagnosticsSummary}
-          expanded={effectiveDiagExpanded}
-          onToggleExpand={handleToggleDiagnostics}
-          onJumpToLine={handleJumpToLine}
-          onDismiss={() => setDiagDismissed(true)}
-        />
-      )}
+      {/* Floating AO3 HTML & CSS Diagnostics Popup */}
+      <DiagnosticsBanner
+        open={effectiveDiagExpanded}
+        htmlIssues={diagnostics}
+        cssIssues={cssDiagnostics}
+        onClose={handleCloseDiagnostics}
+        onJumpToLine={handleJumpToDiagnostic}
+      />
 
       {/* Split Workspace: Mounted Editor Panes + Resizable AO3 Live Preview */}
       <div
@@ -904,6 +938,22 @@ export function EditorWorkspace({
         }${showPreview ? " has-preview" : ""}`}
       >
         <div className="editor-panes-column" style={editorPaneStyle}>
+          {showPreview && (
+            <div className="editor-pane-subheader">
+              <div className="editor-pane-subheader__label">
+                <span className="material-symbols-rounded" aria-hidden="true">
+                  edit
+                </span>
+                <span>{activeModeLabel}</span>
+              </div>
+              {activeMode !== "css" && (
+                <span className="editor-pane-subheader__meta">
+                  {syncEnabled ? "Line & block sync active" : "Sync paused"}
+                </span>
+              )}
+            </div>
+          )}
+
           <div
             id="editor-panel-rich"
             role="tabpanel"
@@ -921,6 +971,7 @@ export function EditorWorkspace({
               active={activeMode === "rich"}
               onChange={onChapterHtmlChange}
               onCursorChange={onCursorChange}
+              onSyncAnchor={handleEditorSyncAnchor}
               onEditorReady={setRichEditorInstance}
               onTransaction={() => setToolbarTick((n) => n + 1)}
               onContextMenu={handleOpenContextMenu("rich")}
@@ -946,6 +997,7 @@ export function EditorWorkspace({
               ariaLabel="Raw AO3 HTML editor"
               onChange={onChapterHtmlChange}
               onCursorChange={onCursorChange}
+              onSyncAnchor={handleEditorSyncAnchor}
               onOpenFindReplace={(withReplace) => {
                 setFindOpen(true);
                 setShowReplace(withReplace);
@@ -1005,14 +1057,19 @@ export function EditorWorkspace({
               }}
             />
 
-            <div className="editor-preview-column">
+            <div ref={previewPaneRef} className="editor-preview-column">
               <Ao3LivePreview
+                ref={previewHandleRef}
                 chapterTitle={chapterTitle}
                 chapterHtml={chapterHtml}
                 workSkinCss={workSkinCss}
                 initialPreviewTheme={
                   appTheme === "paper-light" ? "default" : "reversi"
                 }
+                syncAnchor={syncAnchor}
+                syncEnabled={syncEnabled}
+                onToggleSync={() => setSyncEnabled((prev) => !prev)}
+                onPreviewScrollSync={handlePreviewScrollSync}
               />
             </div>
           </>

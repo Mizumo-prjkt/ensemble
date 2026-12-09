@@ -3,18 +3,111 @@ use crate::types::{
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
+use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
 
 pub struct Ao3Parser;
 
+fn sel(pattern: &str) -> Option<Selector> {
+    Selector::parse(pattern).ok()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(semi_rel) = after_amp[..after_amp.len().min(12)].find(';') {
+            let entity = &after_amp[1..semi_rel];
+            let decoded_char = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after_amp[semi_rel + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[amp_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_tag_text(tag: &str) -> String {
-    tag.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_string()
+    decode_html_entities(tag).trim().to_string()
+}
+
+fn clean_chapter_inner_html(raw: &str) -> String {
+    static RE_LANDMARK: Lazy<Option<Regex>> = Lazy::new(|| {
+        Regex::new(r#"(?si)^\s*<h3[^>]*class=["'][^"']*landmark[^"']*["'][^>]*>.*?</h3>\s*"#)
+            .ok()
+    });
+    static RE_COMMENTS: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r#"(?s)<!--.*?-->"#).ok());
+
+    let step1 = match RE_LANDMARK.as_ref() {
+        Some(re) => re.replace(raw.trim(), "").into_owned(),
+        None => raw.trim().to_string(),
+    };
+    let step2 = match RE_COMMENTS.as_ref() {
+        Some(re) => re.replace_all(&step1, "").into_owned(),
+        None => step1,
+    };
+    step2.trim().to_string()
+}
+
+fn looks_like_ao3_download_boilerplate(css: &str) -> bool {
+    let lower = css.to_lowercase();
+    (lower.contains("p.message") && lower.contains(".meta"))
+        || (lower.contains("#preface") && lower.contains("dl.tags"))
+        || (lower.contains(".meta .tags") && lower.contains("font-family"))
+}
+
+fn strip_chapter_number_prefix(raw_title: &str) -> String {
+    static RE_CHAP_PREFIX: Lazy<Option<Regex>> =
+        Lazy::new(|| Regex::new(r#"(?i)^chapter\s+\d+\s*:\s*"#).ok());
+    let cleaned = decode_html_entities(raw_title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match RE_CHAP_PREFIX.as_ref() {
+        Some(re) => {
+            let stripped = re.replace(&cleaned, "").trim().to_string();
+            if stripped.is_empty() {
+                cleaned
+            } else {
+                stripped
+            }
+        }
+        None => cleaned,
+    }
+}
+
+fn collect_element_text(el: ElementRef<'_>) -> String {
+    el.text().collect::<Vec<_>>().join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn strip_html_tags(input: &str) -> String {
@@ -328,159 +421,399 @@ impl Ao3Parser {
 
     pub fn parse_skin_css(html_data: &[u8]) -> String {
         let html = String::from_utf8_lossy(html_data);
-        static RE1: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)<textarea[^>]+id=["']skin_css["'][^>]*>(.*?)</textarea>"#).unwrap()
-        });
-        static RE2: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?s)<pre[^>]*>(.*?)</pre>"#).unwrap());
+        let doc = Html::parse_document(&html);
 
-        if let Some(caps) = RE1.captures(&html) {
-            return caps[1].trim().to_string();
-        }
-        if let Some(caps) = RE2.captures(&html) {
-            return caps[1].trim().to_string();
+        for pat in [
+            "textarea#skin_css",
+            "#main pre",
+            "pre",
+            "style#workskin",
+        ] {
+            if let Some(s) = sel(pat) {
+                if let Some(el) = doc.select(&s).next() {
+                    let text = el.text().collect::<Vec<_>>().join("");
+                    let decoded = decode_html_entities(&text).trim().to_string();
+                    if !decoded.is_empty() {
+                        return decoded;
+                    }
+                }
+            }
         }
         String::new()
     }
 
+    pub fn extract_work_skin_css(input: &str) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_lowercase();
+        let looks_like_html = lower.contains("<textarea")
+            || lower.contains("<html")
+            || lower.contains("<style")
+            || lower.contains("<pre")
+            || lower.contains("<!doctype");
+
+        if !looks_like_html {
+            return trimmed.to_string();
+        }
+
+        let from_skin_page = Self::parse_skin_css(trimmed.as_bytes());
+        if !from_skin_page.is_empty() {
+            return from_skin_page;
+        }
+
+        Self::parse_full_work(trimmed.as_bytes()).work_skin_css
+    }
+
     pub fn parse_full_work(html_data: &[u8]) -> Ao3FullWork {
         let html = String::from_utf8_lossy(html_data);
+        let doc = Html::parse_document(&html);
         let mut full_work = Ao3FullWork::default();
 
-        static RE_TITLE_HEADER: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)<h2[^>]*class=["'][^"']*title[^"']*["'][^>]*>\s*(.*?)\s*</h2>"#)
-                .unwrap()
-        });
-        if let Some(caps) = RE_TITLE_HEADER.captures(&html) {
-            full_work.summary.title = strip_html_tags(&caps[1]);
+        // 1. Title & Authors (supports both AO3 Download #preface and live work pages)
+        for title_pat in [
+            "#preface .meta h1",
+            "#preface h1",
+            "h2.title.heading",
+            "h2.title",
+        ] {
+            if let Some(s) = sel(title_pat) {
+                if let Some(el) = doc.select(&s).next() {
+                    let title = decode_html_entities(&collect_element_text(el));
+                    if !title.is_empty() {
+                        full_work.summary.title = title;
+                        break;
+                    }
+                }
+            }
         }
 
         let authors = extract_authors(&html);
         if !authors.is_empty() {
             full_work.summary.pseud = authors.join(", ");
+        } else if let Some(byline_sel) = sel("#preface .byline, .preface .byline") {
+            if let Some(el) = doc.select(&byline_sel).next() {
+                let raw = decode_html_entities(&collect_element_text(el));
+                let cleaned = raw
+                    .strip_prefix("by ")
+                    .or_else(|| raw.strip_prefix("By "))
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    full_work.summary.pseud = cleaned;
+                }
+            }
         }
 
+        // 2. Metadata tags (live work `dl.work.meta.group` first, then Download `#preface dl.tags`)
         let ratings = extract_tags_from_dd(&html, "rating");
         if let Some(first_rating) = ratings.first() {
             full_work.summary.rating = first_rating.clone();
         } else {
-            static RE_RATE: Lazy<Regex> = Lazy::new(|| {
-                Regex::new(r#"(?s)<dd[^>]+class=["'][^"']*rating[^"']*tags[^"']*["'][^>]*>(.*?)</dd>"#).unwrap()
+            static RE_RATE: Lazy<Option<Regex>> = Lazy::new(|| {
+                Regex::new(r#"(?s)<dd[^>]+class=["'][^"']*rating[^"']*tags[^"']*["'][^>]*>(.*?)</dd>"#).ok()
             });
-            if let Some(caps) = RE_RATE.captures(&html) {
-                full_work.summary.rating = sanitize_tag_text(&strip_html_tags(&caps[1]));
+            if let Some(re) = RE_RATE.as_ref() {
+                if let Some(caps) = re.captures(&html) {
+                    full_work.summary.rating = sanitize_tag_text(&strip_html_tags(&caps[1]));
+                }
             }
-        }
-        if full_work.summary.rating.is_empty() {
-            full_work.summary.rating = "Not Rated".to_string();
         }
 
         full_work.summary.archive_warnings = extract_tags_from_dd(&html, "warning");
         full_work.summary.categories = extract_tags_from_dd(&html, "category");
         full_work.summary.fandoms = extract_tags_from_dd(&html, "fandom");
-        if !full_work.summary.fandoms.is_empty() {
-            full_work.summary.fandom = full_work.summary.fandoms.join(", ");
-        }
         full_work.summary.relationships = extract_tags_from_dd(&html, "relationship");
         full_work.summary.characters = extract_tags_from_dd(&html, "character");
         full_work.summary.tags = extract_tags_from_dd(&html, "freeform");
 
-        static RE_SUMMARY: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)<div[^>]+class=["'][^"']*summary[^"']*module[^"']*["'][^>]*>\s*<blockquote[^>]*class=["']userstuff["'][^>]*>(.*?)</blockquote>"#).unwrap()
-        });
-        if let Some(caps) = RE_SUMMARY.captures(&html) {
-            full_work.summary.summary_text = strip_html_tags(&caps[1]);
+        // Parse AO3 Downloaded HTML `#preface dl.tags` (<dt>Category:</dt><dd>...</dd>)
+        if let Some(dl_sel) = sel("#preface dl.tags") {
+            if let Some(dl_el) = doc.select(&dl_sel).next() {
+                let tag_link_sel = sel("a");
+                let mut current_label = String::new();
+                for child in dl_el.children() {
+                    if let Some(el_ref) = ElementRef::wrap(child) {
+                        let tag_name = el_ref.value().name();
+                        if tag_name.eq_ignore_ascii_case("dt") {
+                            current_label = collect_element_text(el_ref).to_lowercase();
+                        } else if tag_name.eq_ignore_ascii_case("dd") {
+                            let mut values: Vec<String> = Vec::new();
+                            if let Some(ref a_sel) = tag_link_sel {
+                                for a_el in el_ref.select(a_sel) {
+                                    let t = sanitize_tag_text(&collect_element_text(a_el));
+                                    if !t.is_empty() && !values.contains(&t) {
+                                        values.push(t);
+                                    }
+                                }
+                            }
+                            if values.is_empty() {
+                                for part in collect_element_text(el_ref).split(',') {
+                                    let t = sanitize_tag_text(part);
+                                    if !t.is_empty() && !values.contains(&t) {
+                                        values.push(t);
+                                    }
+                                }
+                            }
+
+                            if current_label.starts_with("rating")
+                                && full_work.summary.rating == "Not Rated"
+                            {
+                                if let Some(first) = values.first() {
+                                    full_work.summary.rating = first.clone();
+                                }
+                            } else if current_label.contains("warning")
+                                && full_work.summary.archive_warnings.is_empty()
+                            {
+                                full_work.summary.archive_warnings = values;
+                            } else if current_label.starts_with("categor")
+                                && full_work.summary.categories.is_empty()
+                            {
+                                full_work.summary.categories = values;
+                            } else if current_label.starts_with("fandom")
+                                && full_work.summary.fandoms.is_empty()
+                            {
+                                full_work.summary.fandoms = values;
+                            } else if current_label.starts_with("relationship")
+                                && full_work.summary.relationships.is_empty()
+                            {
+                                full_work.summary.relationships = values;
+                            } else if current_label.starts_with("character")
+                                && full_work.summary.characters.is_empty()
+                            {
+                                full_work.summary.characters = values;
+                            } else if (current_label.contains("additional tag")
+                                || current_label.contains("freeform"))
+                                && full_work.summary.tags.is_empty()
+                            {
+                                full_work.summary.tags = values;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        static RE_SKIN1: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)<style[^>]*id=["']workskin["'][^>]*>(.*?)</style>"#).unwrap()
-        });
-        static RE_SKIN2: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?s)<style[^>]*>(.*?)</style>"#).unwrap());
-
-        if let Some(caps) = RE_SKIN1.captures(&html).or_else(|| RE_SKIN2.captures(&html)) {
-            full_work.work_skin_css = caps[1].trim().to_string();
+        if full_work.summary.rating.is_empty() {
+            full_work.summary.rating = "Not Rated".to_string();
+        }
+        if !full_work.summary.fandoms.is_empty() {
+            full_work.summary.fandom = full_work.summary.fandoms.join(", ");
         }
 
-        static RE_CHAP_SPLIT: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"<div[^>]+id=["']chapter-\d+["'][^>]*>"#).unwrap());
-        static RE_CHAP_TITLE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)<h3[^>]*class=["']title["'][^>]*>\s*<a[^>]*>[^<]+</a>:?\s*(.*?)\s*</h3>"#).unwrap()
-        });
-        static RE_LANDMARK: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r#"(?s)^\s*<h3[^>]*class=["']landmark[^"'\w]*heading["'][^>]*>.*?</h3>"#)
-                .unwrap()
-        });
-        static RE_COMMENTS: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?s)<!--.*?-->"#).unwrap());
+        // 3. Summary text
+        for sum_pat in [
+            "div.summary.module blockquote.userstuff",
+            "#preface blockquote.userstuff",
+            "blockquote.userstuff",
+        ] {
+            if let Some(s) = sel(sum_pat) {
+                if let Some(el) = doc.select(&s).next() {
+                    let sum_txt = decode_html_entities(&collect_element_text(el));
+                    if !sum_txt.is_empty() {
+                        full_work.summary.summary_text = sum_txt;
+                        break;
+                    }
+                }
+            }
+        }
 
-        let blocks: Vec<&str> = RE_CHAP_SPLIT.split(&html).collect();
-        if blocks.len() > 1 {
-            for (idx, block) in blocks.iter().enumerate().skip(1) {
+        // 4. Work Skin CSS (explicit #workskin style first; skip AO3 Download print boilerplate)
+        if let Some(ws_sel) = sel("style#workskin") {
+            if let Some(el) = doc.select(&ws_sel).next() {
+                full_work.work_skin_css =
+                    decode_html_entities(&el.text().collect::<Vec<_>>().join(""))
+                        .trim()
+                        .to_string();
+            }
+        }
+        if full_work.work_skin_css.is_empty() {
+            if let Some(style_sel) = sel("style") {
+                let mut candidates = Vec::new();
+                for el in doc.select(&style_sel) {
+                    let raw_css =
+                        decode_html_entities(&el.text().collect::<Vec<_>>().join(""))
+                            .trim()
+                            .to_string();
+                    if raw_css.is_empty() || looks_like_ao3_download_boilerplate(&raw_css) {
+                        continue;
+                    }
+                    candidates.push(raw_css);
+                }
+                if let Some(explicit_ws) = candidates.iter().find(|c| c.contains("#workskin")) {
+                    full_work.work_skin_css = explicit_ws.clone();
+                } else if let Some(first_non_boilerplate) = candidates.into_iter().next() {
+                    full_work.work_skin_css = first_non_boilerplate;
+                }
+            }
+        }
+
+        // 5. Chapters extraction (using scraper DOM inner_html so nested <div> elements stay intact)
+        // 5a. Live AO3 multi-chapter page (`div#chapter-1`, `div#chapter-2`, ...)
+        if let Some(chap_container_sel) = sel("div[id^=\"chapter-\"]") {
+            let mut live_chapters: Vec<Ao3ChapterContent> = Vec::new();
+            let title_sel = sel("h3.title");
+            let article_body_sel = sel("div.userstuff[role=\"article\"]");
+            let fallback_body_sel = sel("div.userstuff");
+
+            for el in doc.select(&chap_container_sel) {
+                let Some(id_attr) = el.value().id() else {
+                    continue;
+                };
+                let Some(num_str) = id_attr.strip_prefix("chapter-") else {
+                    continue;
+                };
+                if num_str.parse::<usize>().is_err() {
+                    continue;
+                }
+
+                let idx = live_chapters.len() + 1;
                 let mut chap = Ao3ChapterContent {
                     chapter_number: idx,
                     ..Default::default()
                 };
 
-                if let Some(tc) = RE_CHAP_TITLE.captures(block) {
-                    chap.title = strip_html_tags(&tc[1]);
+                if let Some(ref ts) = title_sel {
+                    if let Some(t_el) = el.select(ts).next() {
+                        chap.title = strip_chapter_number_prefix(&collect_element_text(t_el));
+                    }
                 }
                 if chap.title.is_empty() {
                     chap.title = format!("Chapter {}", idx);
                 }
 
-                let start_idx = block
-                    .find("role=\"article\"")
-                    .or_else(|| block.find("class=\"userstuff"));
-                if let Some(s_idx) = start_idx {
-                    if let Some(rel_gt) = block[s_idx..].find('>') {
-                        let body_start = s_idx + rel_gt + 1;
-                        let mut body_end = block.len();
-                        let end_terms = [
-                            "<div class=\"chapter preface",
-                            "<div id=\"work_endnotes\"",
-                            "<div id=\"feedback\"",
-                            "<!--chapter end-->",
-                            "<!--/chapter-->",
-                        ];
-                        for term in end_terms {
-                            if let Some(rel_pos) = block[body_start..].find(term) {
-                                let pos = body_start + rel_pos;
-                                if pos < body_end {
-                                    body_end = pos;
+                let body_el = article_body_sel
+                    .as_ref()
+                    .and_then(|s| el.select(s).next())
+                    .or_else(|| fallback_body_sel.as_ref().and_then(|s| el.select(s).next()));
+                if let Some(b_el) = body_el {
+                    chap.body_html = clean_chapter_inner_html(&b_el.inner_html());
+                }
+                live_chapters.push(chap);
+            }
+
+            if !live_chapters.is_empty() {
+                full_work.chapters = live_chapters;
+            }
+        }
+
+        // 5b. AO3 Official Downloaded HTML (`#chapters` containing `.meta.group` / `h2.heading` + `div.userstuff`)
+        if full_work.chapters.is_empty() {
+            if let Some(chapters_sel) = sel("#chapters") {
+                if let Some(chapters_el) = doc.select(&chapters_sel).next() {
+                    let has_meta_groups = sel(".meta.group h2.heading, .meta h2.heading")
+                        .map(|s| chapters_el.select(&s).next().is_some())
+                        .unwrap_or(false);
+                    let userstuff_divs: Vec<ElementRef<'_>> = sel("div.userstuff")
+                        .map(|s| chapters_el.select(&s).collect())
+                        .unwrap_or_default();
+
+                    if has_meta_groups || userstuff_divs.len() > 1 {
+                        let heading_sel = sel("h2.heading, h2, h3.title");
+                        let mut downloaded_chapters: Vec<Ao3ChapterContent> = Vec::new();
+                        let mut pending_title: Option<String> = None;
+
+                        for child in chapters_el.children() {
+                            let Some(c_el) = ElementRef::wrap(child) else {
+                                continue;
+                            };
+                            let classes: Vec<&str> = c_el.value().classes().collect();
+                            let tag_name = c_el.value().name();
+
+                            if classes.contains(&"meta") || tag_name == "h2" {
+                                if tag_name == "h2" {
+                                    let t = strip_chapter_number_prefix(&collect_element_text(c_el));
+                                    if !t.is_empty() {
+                                        pending_title = Some(t);
+                                    }
+                                } else if let Some(ref hs) = heading_sel {
+                                    if let Some(h_el) = c_el.select(hs).next() {
+                                        let t = strip_chapter_number_prefix(&collect_element_text(h_el));
+                                        if !t.is_empty() {
+                                            pending_title = Some(t);
+                                        }
+                                    }
                                 }
+                            } else if classes.contains(&"userstuff") {
+                                let idx = downloaded_chapters.len() + 1;
+                                let title = pending_title
+                                    .take()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| format!("Chapter {}", idx));
+                                let body_html = clean_chapter_inner_html(&c_el.inner_html());
+                                downloaded_chapters.push(Ao3ChapterContent {
+                                    chapter_number: idx,
+                                    title,
+                                    body_html,
+                                    ..Default::default()
+                                });
                             }
                         }
-                        let raw_body = block[body_start..body_end].trim();
-                        let without_landmark = RE_LANDMARK.replace(raw_body, "");
-                        let without_comments = RE_COMMENTS.replace_all(&without_landmark, "");
-                        chap.body_html = without_comments.trim().to_string();
+
+                        if !downloaded_chapters.is_empty() {
+                            full_work.chapters = downloaded_chapters;
+                        }
+                    }
+
+                    // Single-chapter AO3 download or `#chapters.userstuff`
+                    if full_work.chapters.is_empty() {
+                        let body_html = if let Some(first_div) = userstuff_divs.into_iter().next() {
+                            clean_chapter_inner_html(&first_div.inner_html())
+                        } else if chapters_el.value().classes().any(|c| c == "userstuff") {
+                            clean_chapter_inner_html(&chapters_el.inner_html())
+                        } else {
+                            String::new()
+                        };
+
+                        if !body_html.is_empty() {
+                            full_work.chapters.push(Ao3ChapterContent {
+                                chapter_number: 1,
+                                title: if full_work.summary.title.is_empty() {
+                                    "Chapter 1".to_string()
+                                } else {
+                                    full_work.summary.title.clone()
+                                },
+                                body_html,
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
-                full_work.chapters.push(chap);
             }
-        } else {
-            let mut chap = Ao3ChapterContent {
+        }
+
+        // 5c. Generic live single-chapter or HTML fragment (`div.userstuff`)
+        if full_work.chapters.is_empty() {
+            let mut body_html = String::new();
+            for body_pat in [
+                "#chapters div.userstuff",
+                "div.userstuff[role=\"article\"]",
+                "div.userstuff",
+            ] {
+                if let Some(s) = sel(body_pat) {
+                    if let Some(el) = doc.select(&s).next() {
+                        body_html = clean_chapter_inner_html(&el.inner_html());
+                        if !body_html.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            full_work.chapters.push(Ao3ChapterContent {
                 chapter_number: 1,
                 title: if full_work.summary.title.is_empty() {
                     "Chapter 1".to_string()
                 } else {
                     full_work.summary.title.clone()
                 },
+                body_html,
                 ..Default::default()
-            };
-            static RE_SINGLE_BODY: Lazy<Regex> = Lazy::new(|| {
-                Regex::new(r#"(?s)<div[^>]+class=["']userstuff[^"']*["'][^>]*>(.*?)</div>"#)
-                    .unwrap()
             });
-            if let Some(caps) = RE_SINGLE_BODY.captures(&html) {
-                let without_comments = RE_COMMENTS.replace_all(caps[1].trim(), "");
-                chap.body_html = without_comments.trim().to_string();
-            }
-            full_work.chapters.push(chap);
         }
 
-        // Scan all chapters for embedded <img> tags
+        // 6. Scan all chapters for embedded <img> tags
         static RE_IMG: Lazy<Regex> =
             Lazy::new(|| Regex::new(r#"(?i)<img\b([^>]*?)/?>"#).unwrap());
         static RE_SRC: Lazy<Regex> =

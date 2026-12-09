@@ -94,6 +94,21 @@ fn test_editor_diagnostics_full_suite() {
             .issues
             .iter()
             .any(|i| i.message.contains("Unclosed block") && i.is_error));
+
+        // Ensure decimals inside property values (e.g. 0.4 in rgba) never trigger duplicate '.4' warnings
+        let decimal_css = r#"#workskin .geo {
+    text-shadow: 0 0 5px rgba(227, 179, 66, 0.4);
+}
+#workskin .electro {
+    text-shadow: 0 0 5px rgba(176, 143, 199, 0.4);
+}
+"#;
+        let decimal_report = CssLinter::lint_css(decimal_css, None);
+        assert!(
+            decimal_report.issues.is_empty(),
+            "Expected no issues on decimal values, got: {:?}",
+            decimal_report.issues
+        );
     }
 
     // 3. Test DiffUtil safe CSS extraction with hyphenated classes & warning throttling

@@ -9,12 +9,18 @@ import "./styles/screens.css";
 import "./styles/plugins.css";
 import "./styles/modals.css";
 import { App } from "./App";
+import { Ao3BrowserChrome } from "./components/shell/Ao3BrowserChrome";
+
+const windowParam =
+  typeof window !== "undefined"
+    ? new URLSearchParams(window.location.search).get("window")
+    : null;
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <App />
+      {windowParam === "ao3-browser" ? <Ao3BrowserChrome /> : <App />}
     </StrictMode>,
   );
 }

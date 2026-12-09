@@ -11,7 +11,79 @@ static STYLE_ATTR_RE: Lazy<Regex> =
 static TAG_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"</?([a-zA-Z][\w:-]*)").unwrap());
 static CSS_CLASS_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\.([a-zA-Z0-9_-]+)").unwrap());
+    Lazy::new(|| Regex::new(r"\.([a-zA-Z_-][a-zA-Z0-9_-]*)").unwrap());
+
+fn build_css_selector_masked(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut masked = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_comment = false;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                masked.push(b' ');
+                masked.push(b' ');
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            masked.push(if b == b'\n' { b'\n' } else { b' ' });
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                masked.push(b' ');
+                masked.push(b' ');
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            masked.push(if b == b'\n' { b'\n' } else { b' ' });
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            masked.push(b' ');
+            masked.push(b' ');
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            masked.push(b' ');
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            masked.push(b'{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            masked.push(b'}');
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 {
+            masked.push(b);
+        } else {
+            masked.push(if b == b'\n' { b'\n' } else { b' ' });
+        }
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&masked).into_owned()
+}
 static HTML_CLASS_ATTR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"\bclass\s*=\s*["']([^"']+)["']"#).unwrap());
 
@@ -190,7 +262,8 @@ impl CssLinter {
         let mut duplicates: Vec<String> = Vec::new();
         let mut issues: Vec<CodeDiagnosticIssue> = Vec::new();
 
-        for cap in CSS_CLASS_RE.captures_iter(css) {
+        let masked_selectors = build_css_selector_masked(css);
+        for cap in CSS_CLASS_RE.captures_iter(&masked_selectors) {
             let full = cap.get(0).unwrap();
             let mut class_name = cap[1].to_string();
             if let Some(colon_idx) = class_name.find(':') {

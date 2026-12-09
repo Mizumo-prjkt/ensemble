@@ -1,5 +1,5 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   readText as readClipboardText,
@@ -9,6 +9,8 @@ import type {
   AboutInfoDto,
   AgentActivityDto,
   Ao3AuthStatusDto,
+  Ao3HtmlPreviewDto,
+  Ao3WebviewStatusDto,
   Ao3WorkSkinDto,
   Ao3WorkSummaryDto,
   AppSettingsDto,
@@ -21,6 +23,8 @@ import type {
   PluginExecutionResultDto,
   PluginInfoDto,
   PluginInstallProgressEvent,
+  PluginPermissionsDto,
+  PluginSecurityReviewDto,
   PluginWindowDescriptorDto,
   ProjectMetadataDto,
   SamplePluginCatalogItemDto,
@@ -191,6 +195,15 @@ const browserFallbackState: {
       peakMemoryBytes: 42180,
       lastExecMs: 3,
       allowedDomains: [],
+      detectedDomains: [],
+      permissions: {
+        allowEditorRead: true,
+        allowEditorWrite: false,
+        allowStorage: false,
+        allowUi: true,
+        allowNetwork: false,
+        allowedDomains: {},
+      },
       scopes: [
         { label: "Active Chapter", kind: "chapter" },
         { label: "No Network", kind: "sandbox" },
@@ -449,7 +462,7 @@ export async function openPluginFileDialog(): Promise<string | null> {
     });
     return typeof selected === "string" ? selected : null;
   }
-  return null;
+  return "/local/community_quote_fetcher.er";
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
@@ -855,7 +868,11 @@ export const api = {
   },
 
   async setTheme(theme: string): Promise<ThemeStateDto> {
-    if (isTauriRuntime()) return invoke("set_theme", { theme });
+    if (isTauriRuntime()) {
+      const next = await invoke<ThemeStateDto>("set_theme", { theme });
+      void emitTo("ao3-chrome", "theme-updated", next).catch(() => {});
+      return next;
+    }
     const normalized = theme === "light" || theme === "paper-light" ? "paper-light" : theme === "darker" ? "darker" : "reversi";
     browserFallbackState.settings.theme = normalized;
     browserFallbackState.themeState.currentTheme = normalized;
@@ -867,7 +884,11 @@ export const api = {
   },
 
   async setSkinFlavor(flavor: string): Promise<ThemeStateDto> {
-    if (isTauriRuntime()) return invoke("set_skin_flavor", { flavor });
+    if (isTauriRuntime()) {
+      const next = await invoke<ThemeStateDto>("set_skin_flavor", { flavor });
+      void emitTo("ao3-chrome", "theme-updated", next).catch(() => {});
+      return next;
+    }
     browserFallbackState.settings.skinFlavor = flavor;
     browserFallbackState.themeState.skinFlavor = flavor;
     browserFallbackState.themeState.isMaterialYou = flavor === "materialyou";
@@ -875,24 +896,361 @@ export const api = {
   },
 
   async updateAppSettings(settings: AppSettingsDto): Promise<ThemeStateDto> {
-    if (isTauriRuntime()) return invoke("update_app_settings", { settings });
+    if (isTauriRuntime()) {
+      const next = await invoke<ThemeStateDto>("update_app_settings", { settings });
+      void emitTo("ao3-chrome", "theme-updated", next).catch(() => {});
+      return next;
+    }
     browserFallbackState.settings = { ...settings };
     browserFallbackState.themeState.settings = { ...settings };
     return structuredClone(browserFallbackState.themeState);
   },
 
   async resetAppSettings(): Promise<ThemeStateDto> {
-    if (isTauriRuntime()) return invoke("reset_app_settings");
+    if (isTauriRuntime()) {
+      const next = await invoke<ThemeStateDto>("reset_app_settings");
+      void emitTo("ao3-chrome", "theme-updated", next).catch(() => {});
+      return next;
+    }
     return api.setTheme("reversi");
   },
 
   async rescanWallpaperColor(): Promise<ThemeStateDto> {
-    if (isTauriRuntime()) return invoke("rescan_wallpaper_color");
+    if (isTauriRuntime()) {
+      const next = await invoke<ThemeStateDto>("rescan_wallpaper_color");
+      void emitTo("ao3-chrome", "theme-updated", next).catch(() => {});
+      return next;
+    }
     return structuredClone(browserFallbackState.themeState);
   },
 
   async listInstalledPlugins(): Promise<PluginInfoDto[]> {
     if (isTauriRuntime()) return invoke("list_installed_plugins");
+    return structuredClone(browserFallbackState.plugins);
+  },
+
+  async inspectLocalPlugin(path: string): Promise<PluginSecurityReviewDto> {
+    if (isTauriRuntime()) return invoke("inspect_local_plugin", { path });
+    const filename = path.split("/").pop() || "community_quote_fetcher.er";
+    const pluginId = filename.replace(/\.er$/i, "");
+    const existing = browserFallbackState.plugins.find((p) => p.id === pluginId) ?? null;
+    const sourcePreview = [
+      "# @name: Community Epigraph & Quote Fetcher",
+      "# @version: 1.0.2",
+      "# @author: Community Contributor",
+      "# @description: Fetches an epigraph quote from quotes.example.org and inserts it into the active chapter.",
+      "",
+      "@on_toolbar_click(\"Insert Daily Epigraph\")",
+      "@on_context_menu(\"Insert Quote From Selection\")",
+      "def fetch_quote():",
+      "    sel = editor.get_selection()",
+      "    resp = http.get(\"https://quotes.example.org/daily\")",
+      "    if resp[\"ok\"]:",
+      "        editor.insert_html(\"<blockquote>\" + resp[\"body\"] + \"</blockquote>\")",
+    ].join("\n");
+    return {
+      pluginId,
+      name: "Community Epigraph & Quote Fetcher",
+      version: "1.0.2",
+      author: "Community Contributor",
+      description:
+        "Fetches an epigraph quote from quotes.example.org and inserts it into the active chapter.",
+      sourceKind: "local",
+      sourceLabel: filename,
+      sourcePath: path,
+      alreadyInstalled: Boolean(existing),
+      existingVersion: existing?.version ?? null,
+      sha256Hex: "8f3c2d91a4e07b15620c9a3d55f8e12b90c4e1a6738f1d440a21c7b9e6a3d104",
+      byteSize: sourcePreview.length,
+      lineCount: sourcePreview.split("\n").length,
+      syntaxValid: true,
+      syntaxError: null,
+      riskLevel: "elevated",
+      riskReasons: [
+        "Contains http.get or http.post calls; network access stays disabled unless you enable it.",
+        "Can modify chapter HTML or chapter titles.",
+      ],
+      capabilities: [
+        {
+          id: "editor_read",
+          title: "Read chapter and project text",
+          detail:
+            "Reads the active chapter, including selected text, plain text, HTML, word count, or Work Skin CSS.",
+          icon: "visibility",
+          severity: "standard",
+          permissionKey: "allowEditorRead",
+          apis: ["editor.get_selection"],
+        },
+        {
+          id: "editor_write",
+          title: "Modify chapter HTML or titles",
+          detail:
+            "Can insert, replace, or rewrite HTML content or the title of your active chapter.",
+          icon: "edit_note",
+          severity: "elevated",
+          permissionKey: "allowEditorWrite",
+          apis: ["editor.insert_html"],
+        },
+        {
+          id: "network",
+          title: "Contact external HTTPS servers",
+          detail:
+            "Attempts outbound HTTP GET requests over HTTPS. Off by default until you enable network access and approve each domain.",
+          icon: "public",
+          severity: "elevated",
+          permissionKey: "allowNetwork",
+          apis: ["http.get"],
+        },
+      ],
+      unusedCapabilities: ["Local plugin storage", "Custom UI windows"],
+      hooks: [
+        "Toolbar action: Insert Daily Epigraph",
+        "Right-click Plugins menu: Insert Quote From Selection",
+      ],
+      usesNetwork: true,
+      usesHttpGet: true,
+      usesHttpPost: false,
+      usesHttpInspect: false,
+      usesDynamicUrls: false,
+      detectedDomains: ["quotes.example.org"],
+      urlFindings: [
+        {
+          rawUrl: "https://quotes.example.org/daily",
+          scheme: "https",
+          isHttps: true,
+          host: "quotes.example.org",
+          hasHomographOrNonAscii: false,
+          isPunycodeIdn: false,
+          characterIdRepresentation: "https://quotes.example.org/daily",
+          violationSummary: null,
+        },
+      ],
+      recommendedPermissions: {
+        allowEditorRead: true,
+        allowEditorWrite: true,
+        allowStorage: false,
+        allowUi: true,
+        allowNetwork: false,
+        allowedDomains: { "quotes.example.org": false },
+      },
+      currentPermissions: existing?.permissions ?? null,
+      sourcePreview,
+    };
+  },
+
+  async inspectSamplePlugin(pluginId: string): Promise<PluginSecurityReviewDto> {
+    if (isTauriRuntime()) return invoke("inspect_sample_plugin", { pluginId });
+    const item = browserFallbackState.catalog.find((c) => c.id === pluginId);
+    if (!item) throw new Error(`Sample plugin '${pluginId}' not found`);
+    const existing = browserFallbackState.plugins.find((p) => p.id === pluginId) ?? null;
+    const isNetSample = item.scopes.some((s) => s.kind === "network");
+    const sourcePreview = isNetSample
+      ? "# @name: AO3 HTTPS Link Inspector\n# @version: 1.2.0\n\n@on_toolbar_click(\"HTTPS & Link Security UI\")\ndef open_net_inspector():\n    ui.create_window(\"HTTPS & Character-ID Link Inspector\", 500, 420)\n    http.inspect_link(\"https://archiveofourown.org\")\n    http.get(\"https://archiveofourown.org\")\n    ui.show_window()\n"
+      : `# @name: ${item.name}\n# @version: ${item.version}\n\n@on_toolbar_click("${item.name}")\ndef run_sample():\n    editor.get_plain_text()\n    status.notify("Sample ready")\n`;
+    return {
+      pluginId: item.id,
+      name: item.name,
+      version: item.version,
+      author: item.author,
+      description: item.description,
+      sourceKind: "sample",
+      sourceLabel: item.filename,
+      sourcePath: item.filename,
+      alreadyInstalled: Boolean(existing),
+      existingVersion: existing?.version ?? null,
+      sha256Hex: "2b4d90c3e7f12844b89d01a5c4e2f80912d3c4b5a6e7f8091a2b3c4d5e6f7081",
+      byteSize: sourcePreview.length,
+      lineCount: sourcePreview.split("\n").length,
+      syntaxValid: true,
+      syntaxError: null,
+      riskLevel: isNetSample ? "elevated" : "standard",
+      riskReasons: isNetSample
+        ? [
+            "Contains http.get or http.post calls; network access stays disabled unless you enable it.",
+          ]
+        : [],
+      capabilities: isNetSample
+        ? [
+            {
+              id: "ui",
+              title: "Show plugin UI and toolbar actions",
+              detail:
+                "Creates floating sandbox windows, toolbar buttons, right-click Plugins menu entries, notifications, or status badges.",
+              icon: "web_asset",
+              severity: "standard",
+              permissionKey: "allowUi",
+              apis: ["ui.create_window", "ui.show_window"],
+            },
+            {
+              id: "http_inspect",
+              title: "Inspect URL strings locally",
+              detail:
+                "Checks URLs for non-HTTPS schemes and deceptive Unicode lookalike characters locally without opening a connection.",
+              icon: "link",
+              severity: "standard",
+              permissionKey: null,
+              apis: ["http.inspect_link"],
+            },
+            {
+              id: "network",
+              title: "Contact external HTTPS servers",
+              detail:
+                "Attempts outbound HTTP GET requests over HTTPS. Off by default until you enable network access and approve each domain.",
+              icon: "public",
+              severity: "elevated",
+              permissionKey: "allowNetwork",
+              apis: ["http.get"],
+            },
+          ]
+        : [
+            {
+              id: "editor_read",
+              title: "Read chapter and project text",
+              detail:
+                "Reads the active chapter, including selected text, plain text, HTML, word count, or Work Skin CSS.",
+              icon: "visibility",
+              severity: "standard",
+              permissionKey: "allowEditorRead",
+              apis: ["editor.get_plain_text"],
+            },
+            {
+              id: "ui",
+              title: "Show plugin UI and toolbar actions",
+              detail:
+                "Creates floating sandbox windows, toolbar buttons, right-click Plugins menu entries, notifications, or status badges.",
+              icon: "web_asset",
+              severity: "standard",
+              permissionKey: "allowUi",
+              apis: ["status.notify"],
+            },
+          ],
+      unusedCapabilities: isNetSample
+        ? ["Read chapter text", "Modify chapter or Work Skin", "Local plugin storage"]
+        : ["Modify chapter or Work Skin", "Local plugin storage", "Outbound network"],
+      hooks: [`Toolbar action: ${item.name}`],
+      usesNetwork: isNetSample,
+      usesHttpGet: isNetSample,
+      usesHttpPost: false,
+      usesHttpInspect: isNetSample,
+      usesDynamicUrls: false,
+      detectedDomains: isNetSample ? ["archiveofourown.org"] : [],
+      urlFindings: isNetSample
+        ? [
+            {
+              rawUrl: "https://archiveofourown.org",
+              scheme: "https",
+              isHttps: true,
+              host: "archiveofourown.org",
+              hasHomographOrNonAscii: false,
+              isPunycodeIdn: false,
+              characterIdRepresentation: "https://archiveofourown.org",
+              violationSummary: null,
+            },
+          ]
+        : [],
+      recommendedPermissions: {
+        allowEditorRead: !isNetSample,
+        allowEditorWrite: false,
+        allowStorage: false,
+        allowUi: true,
+        allowNetwork: false,
+        allowedDomains: isNetSample ? { "archiveofourown.org": false } : {},
+      },
+      currentPermissions: existing?.permissions ?? null,
+      sourcePreview,
+    };
+  },
+
+  async inspectInstalledPlugin(pluginId: string): Promise<PluginSecurityReviewDto> {
+    if (isTauriRuntime()) return invoke("inspect_installed_plugin", { pluginId });
+    const plugin = browserFallbackState.plugins.find((p) => p.id === pluginId);
+    if (!plugin) throw new Error(`Plugin '${pluginId}' is not installed`);
+    const isNet = plugin.detectedDomains.length > 0 || plugin.allowedDomains.length > 0;
+    const sourcePreview = `# @name: ${plugin.name}\n# @version: ${plugin.version}\n\n# Installed script at ${plugin.filePath}\n`;
+    return {
+      pluginId: plugin.id,
+      name: plugin.name,
+      version: plugin.version,
+      author: plugin.author,
+      description: plugin.description,
+      sourceKind: "installed",
+      sourceLabel: plugin.filePath.split("/").pop() || `${plugin.id}.er`,
+      sourcePath: plugin.filePath,
+      alreadyInstalled: true,
+      existingVersion: plugin.version,
+      sha256Hex: "4c1e8b30a9f275c1d6e092a384f5b71029c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4",
+      byteSize: sourcePreview.length,
+      lineCount: sourcePreview.split("\n").length,
+      syntaxValid: true,
+      syntaxError: null,
+      riskLevel: isNet ? "elevated" : "standard",
+      riskReasons: isNet
+        ? ["Contains http.get or http.post calls; network access stays disabled unless you enable it."]
+        : [],
+      capabilities: [
+        {
+          id: "editor_read",
+          title: "Read chapter and project text",
+          detail:
+            "Reads the active chapter, including selected text, plain text, HTML, word count, or Work Skin CSS.",
+          icon: "visibility",
+          severity: "standard",
+          permissionKey: "allowEditorRead",
+          apis: ["editor.get_selection"],
+        },
+        ...(isNet
+          ? [
+              {
+                id: "network",
+                title: "Contact external HTTPS servers",
+                detail:
+                  "Attempts outbound HTTP GET requests over HTTPS. Off by default until you enable network access and approve each domain.",
+                icon: "public",
+                severity: "elevated" as const,
+                permissionKey: "allowNetwork" as const,
+                apis: ["http.get"],
+              },
+            ]
+          : []),
+      ],
+      unusedCapabilities: isNet ? ["Local plugin storage"] : ["Outbound network", "Local plugin storage"],
+      hooks: plugin.toolbarActions.map((a) => `Toolbar action: ${a.label}`),
+      usesNetwork: isNet,
+      usesHttpGet: isNet,
+      usesHttpPost: false,
+      usesHttpInspect: false,
+      usesDynamicUrls: false,
+      detectedDomains: plugin.detectedDomains,
+      urlFindings: plugin.detectedDomains.map((d) => ({
+        rawUrl: `https://${d}`,
+        scheme: "https",
+        isHttps: true,
+        host: d,
+        hasHomographOrNonAscii: false,
+        isPunycodeIdn: false,
+        characterIdRepresentation: `https://${d}`,
+        violationSummary: null,
+      })),
+      recommendedPermissions: plugin.permissions,
+      currentPermissions: plugin.permissions,
+      sourcePreview,
+    };
+  },
+
+  async updatePluginPermissions(
+    pluginId: string,
+    permissions: PluginPermissionsDto,
+  ): Promise<PluginInfoDto[]> {
+    if (isTauriRuntime()) {
+      return invoke("update_plugin_permissions", { pluginId, permissions });
+    }
+    const target = browserFallbackState.plugins.find((p) => p.id === pluginId);
+    if (target) {
+      target.permissions = structuredClone(permissions);
+      target.allowedDomains = Object.entries(permissions.allowedDomains)
+        .filter(([, allowed]) => allowed)
+        .map(([domain]) => domain);
+    }
     return structuredClone(browserFallbackState.plugins);
   },
 
@@ -904,11 +1262,16 @@ export const api = {
   async installSamplePlugin(
     pluginId: string,
     onEvent?: (ev: PluginInstallProgressEvent) => void,
+    permissions?: PluginPermissionsDto,
   ): Promise<PluginInfoDto[]> {
     if (isTauriRuntime()) {
       const channel = new Channel<PluginInstallProgressEvent>();
       if (onEvent) channel.onmessage = onEvent;
-      return invoke("install_sample_plugin", { pluginId, onProgress: channel });
+      return invoke("install_sample_plugin", {
+        pluginId,
+        permissions: permissions ?? null,
+        onProgress: channel,
+      });
     }
     const item = browserFallbackState.catalog.find((c) => c.id === pluginId);
     if (item) {
@@ -916,33 +1279,98 @@ export const api = {
       onEvent?.({ event: "progress", data: { pluginId, percent: 68, stage: "Verifying AST sandbox..." } });
       await new Promise((r) => setTimeout(r, 250));
       item.installed = true;
-      if (!browserFallbackState.plugins.some((p) => p.id === item.id)) {
-        browserFallbackState.plugins.push({
-          id: item.id,
-          name: item.name,
-          version: item.version,
-          author: item.author,
-          description: item.description,
-          filePath: `plugins/${item.filename}`,
-          enabled: true,
-          quarantined: false,
-          quarantineReason: "",
-          lastError: "",
-          peakMemoryBytes: 38400,
-          lastExecMs: 2,
-          allowedDomains: item.scopes.some((s) => s.kind === "network") ? ["archiveofourown.org"] : [],
-          scopes: item.scopes,
-          toolbarActions: [{ label: `Run ${item.name}`, funcName: "on_launch" }],
-          contextMenuActions: [{ label: item.name, funcName: "on_launch" }],
-        });
+      const defaultDetected = item.scopes.some((s) => s.kind === "network")
+        ? ["archiveofourown.org"]
+        : [];
+      const resolvedPerms: PluginPermissionsDto = permissions ?? {
+        allowEditorRead: true,
+        allowEditorWrite: true,
+        allowStorage: true,
+        allowUi: true,
+        allowNetwork: false,
+        allowedDomains: Object.fromEntries(defaultDetected.map((d) => [d, false])),
+      };
+      const allowedDomains = resolvedPerms.allowNetwork
+        ? Object.entries(resolvedPerms.allowedDomains)
+            .filter(([, ok]) => ok)
+            .map(([d]) => d)
+        : [];
+      const nextEntry: PluginInfoDto = {
+        id: item.id,
+        name: item.name,
+        version: item.version,
+        author: item.author,
+        description: item.description,
+        filePath: `plugins/${item.filename}`,
+        enabled: true,
+        quarantined: false,
+        quarantineReason: "",
+        lastError: "",
+        peakMemoryBytes: 38400,
+        lastExecMs: 2,
+        allowedDomains,
+        detectedDomains: defaultDetected,
+        permissions: resolvedPerms,
+        scopes: item.scopes,
+        toolbarActions: [{ label: `Run ${item.name}`, funcName: "on_launch" }],
+        contextMenuActions: [{ label: item.name, funcName: "on_launch" }],
+      };
+      const idx = browserFallbackState.plugins.findIndex((p) => p.id === item.id);
+      if (idx >= 0) {
+        browserFallbackState.plugins[idx] = nextEntry;
+      } else {
+        browserFallbackState.plugins.push(nextEntry);
       }
       onEvent?.({ event: "completed", data: { pluginId, success: true, message: "Installed" } });
     }
     return structuredClone(browserFallbackState.plugins);
   },
 
-  async installLocalPlugin(path: string): Promise<PluginInfoDto[]> {
-    if (isTauriRuntime()) return invoke("install_local_plugin", { path });
+  async installLocalPlugin(
+    path: string,
+    permissions?: PluginPermissionsDto,
+  ): Promise<PluginInfoDto[]> {
+    if (isTauriRuntime()) {
+      return invoke("install_local_plugin", { path, permissions: permissions ?? null });
+    }
+    const review = await api.inspectLocalPlugin(path);
+    const resolvedPerms = permissions ?? review.recommendedPermissions;
+    const allowedDomains = resolvedPerms.allowNetwork
+      ? Object.entries(resolvedPerms.allowedDomains)
+          .filter(([, ok]) => ok)
+          .map(([d]) => d)
+      : [];
+    const nextEntry: PluginInfoDto = {
+      id: review.pluginId,
+      name: review.name,
+      version: review.version,
+      author: review.author,
+      description: review.description,
+      filePath: path,
+      enabled: true,
+      quarantined: false,
+      quarantineReason: "",
+      lastError: "",
+      peakMemoryBytes: 18432,
+      lastExecMs: 2,
+      allowedDomains,
+      detectedDomains: review.detectedDomains,
+      permissions: resolvedPerms,
+      scopes: [
+        { label: "Active Chapter", kind: "chapter" },
+        ...(allowedDomains.length > 0
+          ? allowedDomains.map((d) => ({ label: `HTTPS: ${d}`, kind: "network" as const }))
+          : [{ label: "No Network", kind: "sandbox" as const }]),
+      ],
+      toolbarActions: [{ label: "Insert Daily Epigraph", funcName: "fetch_quote" }],
+      contextMenuActions: [{ label: "Insert Quote From Selection", funcName: "fetch_quote" }],
+    };
+    const idx = browserFallbackState.plugins.findIndex((p) => p.id === review.pluginId);
+    if (idx >= 0) {
+      browserFallbackState.plugins[idx] = nextEntry;
+    } else {
+      browserFallbackState.plugins.push(nextEntry);
+    }
     return structuredClone(browserFallbackState.plugins);
   },
 
@@ -1268,6 +1696,125 @@ export const api = {
   async ao3ImportWork(workId: number): Promise<WorkspaceStateDto> {
     if (isTauriRuntime()) return invoke("ao3_import_work", { workId });
     return createSampleBrowserProject(`AO3 Work #${workId}`, true);
+  },
+
+  async ao3PreviewHtmlImport(html: string, customCss?: string): Promise<Ao3HtmlPreviewDto> {
+    if (isTauriRuntime()) {
+      return invoke("ao3_preview_html_import", { html, customCss: customCss ?? null });
+    }
+    const titleMatch = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || html.match(/<h2[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/h2>/i);
+    const plainWords = html.replace(/<[^>]+>/g, " ").trim().split(/\s+/).filter(Boolean).length;
+    const styleMatch = html.match(/<style[^>]*id=["']workskin["'][^>]*>([\s\S]*?)<\/style>/i);
+    const resolvedCss = customCss?.trim() || (styleMatch ? styleMatch[1].trim() : "");
+    return {
+      title: titleMatch ? titleMatch[1].replace(/<[^>]+>/g, "").trim() : "Imported AO3 HTML",
+      author: "Author",
+      rating: "Not Rated",
+      fandoms: [],
+      tags: [],
+      chapterCount: plainWords > 0 ? 1 : 0,
+      totalWords: plainWords,
+      hasWorkSkin: resolvedCss.length > 0,
+      workSkinCss: resolvedCss,
+      sourceKind: html.includes('id="preface"') ? "download-html" : "live-page",
+      warnings: plainWords === 0 ? ["No chapter prose detected."] : [],
+    };
+  },
+
+  async ao3ImportFromHtml(html: string, customCss?: string): Promise<WorkspaceStateDto> {
+    if (isTauriRuntime()) {
+      return invoke("ao3_import_from_html", { html, customCss: customCss ?? null });
+    }
+    const preview = await api.ao3PreviewHtmlImport(html, customCss);
+    return createSampleBrowserProject(preview.title || "Imported AO3 HTML", true);
+  },
+
+  async ao3ExtractWorkSkinCss(input: string): Promise<string> {
+    if (isTauriRuntime()) return invoke("ao3_extract_work_skin_css", { input });
+    const ta = input.match(/<textarea[^>]+id=["']skin_css["'][^>]*>([\s\S]*?)<\/textarea>/i);
+    const pre = input.match(/<pre[^>]*>([\s\S]*?)<\/pre>/i);
+    const raw = ta ? ta[1] : pre ? pre[1] : input;
+    return raw.replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").trim();
+  },
+
+  async ao3OpenExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("ao3_open_external_url", { url });
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+
+  async ao3WebviewStatus(): Promise<Ao3WebviewStatusDto> {
+    if (isTauriRuntime()) return invoke("ao3_webview_status");
+    return {
+      isOpen: false,
+      url: "",
+      title: "",
+      pageKind: "other",
+      canImportWork: false,
+      canImportSkin: false,
+      suggestEntireWork: false,
+      hasCapturedDownload: false,
+      capturedDownloadFilename: null,
+      capturedDownloadPreview: null,
+    };
+  },
+
+  async ao3WebviewOpen(startUrl?: string): Promise<Ao3WebviewStatusDto> {
+    if (isTauriRuntime()) return invoke("ao3_webview_open", { startUrl: startUrl ?? null });
+    return api.ao3WebviewStatus();
+  },
+
+  async ao3WebviewNavigate(url: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("ao3_webview_navigate", { url });
+  },
+
+  async ao3WebviewHistoryBack(): Promise<void> {
+    if (isTauriRuntime()) return invoke("ao3_webview_history_back");
+  },
+
+  async ao3WebviewHistoryForward(): Promise<void> {
+    if (isTauriRuntime()) return invoke("ao3_webview_history_forward");
+  },
+
+  async ao3WebviewReload(): Promise<void> {
+    if (isTauriRuntime()) return invoke("ao3_webview_reload");
+  },
+
+  async ao3WebviewClose(): Promise<Ao3WebviewStatusDto> {
+    if (isTauriRuntime()) return invoke("ao3_webview_close");
+    return api.ao3WebviewStatus();
+  },
+
+  async onThemeUpdated(cb: (theme: ThemeStateDto) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<ThemeStateDto>("theme-updated", (e) => cb(e.payload));
+    }
+    return () => {};
+  },
+
+  async ao3WebviewCaptureWork(customCss?: string): Promise<WorkspaceStateDto> {
+    if (isTauriRuntime()) {
+      return invoke("ao3_webview_capture_work", { customCss: customCss ?? null });
+    }
+    return createSampleBrowserProject("Captured AO3 Work", true);
+  },
+
+  async ao3WebviewCaptureSkin(): Promise<string> {
+    if (isTauriRuntime()) return invoke("ao3_webview_capture_skin");
+    return "#workskin .sample { color: #990000; }";
+  },
+
+  async ao3WebviewImportCapturedDownload(customCss?: string): Promise<WorkspaceStateDto> {
+    if (isTauriRuntime()) {
+      return invoke("ao3_webview_import_captured_download", { customCss: customCss ?? null });
+    }
+    return createSampleBrowserProject("Downloaded AO3 Work", true);
+  },
+
+  async onAo3WebviewStatus(cb: (status: Ao3WebviewStatusDto) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<Ao3WebviewStatusDto>("ao3-webview-status", (e) => cb(e.payload));
+    }
+    return () => {};
   },
 
   async getTaskManagerTelemetry(): Promise<TaskManagerTelemetryDto> {

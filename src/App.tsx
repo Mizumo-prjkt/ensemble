@@ -39,7 +39,8 @@ import { TaskManagerModal } from "./components/modals/TaskManagerModal";
 import { ImageEmbedModal } from "./components/modals/ImageEmbedModal";
 import { Ao3ImportModal } from "./components/modals/Ao3ImportModal";
 import { HelpAboutModal } from "./components/modals/HelpAboutModal";
-import { PluginWindowModal } from "./components/plugins/PluginWindowModal";
+import { PluginWindowsLayer, type PluginFloatingSession } from "./components/plugins/PluginWindowModal";
+import { applyDocumentTheme, derivePreferenceFromTheme } from "./lib/themeDom";
 import { UndoToast } from "./components/ui/UndoToast";
 import { ContextMenu, type ContextMenuItem } from "./components/ui/ContextMenu";
 import type { PopoverMenuItem } from "./components/ui/PopoverMenu";
@@ -53,8 +54,7 @@ type ActiveModal =
   | "image-embed"
   | "ao3-import"
   | "help"
-  | "about"
-  | "plugin-window";
+  | "about";
 
 interface ToastState {
   visible: boolean;
@@ -125,65 +125,6 @@ const DEFAULT_MCP_STATUS: McpStatusDto = {
   discoveryFilePath: "",
 };
 
-const TOKEN_CSS_VAR_KEYS: [keyof ThemeStateDto["tokens"], string][] = [
-  ["surfaceBase", "--color-surface-base"],
-  ["surfaceContainer", "--color-surface-container"],
-  ["surfaceContainerHigh", "--color-surface-container-high"],
-  ["surfaceElevated", "--color-surface-elevated"],
-  ["textPrimary", "--color-text-primary"],
-  ["textSecondary", "--color-text-secondary"],
-  ["accentPrimary", "--color-accent-primary"],
-  ["accentPrimaryHover", "--color-accent-primary-hover"],
-  ["accentOnPrimary", "--color-accent-on-primary"],
-  ["accentText", "--color-accent-text"],
-  ["accentTonalBg", "--color-accent-tonal-bg"],
-  ["accentOnTonal", "--color-accent-on-tonal"],
-  ["borderSubtle", "--color-border-subtle"],
-  ["borderOutline", "--color-border-outline"],
-  ["focusRing", "--color-focus-ring"],
-  ["statusSuccess", "--color-status-success"],
-  ["statusWarning", "--color-status-warning"],
-  ["statusDanger", "--color-status-danger"],
-  ["elevationOverlay", "--elevation-overlay"],
-];
-
-function applyDocumentTheme(themeState: ThemeStateDto, pref: ThemePreference): void {
-  const root = document.documentElement;
-  let attr = themeState.tokens.themeAttribute || "reversi";
-
-  if (pref === "system" && typeof window !== "undefined" && window.matchMedia) {
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    attr = prefersDark ? "reversi" : "paper-light";
-  }
-
-  root.setAttribute("data-theme", attr);
-  root.setAttribute(
-    "data-menu-style",
-    themeState.settings.contextMenuStyle || "material-expressive",
-  );
-
-  if (themeState.isMaterialYou) {
-    for (const [key, cssVar] of TOKEN_CSS_VAR_KEYS) {
-      root.style.setProperty(cssVar, themeState.tokens[key]);
-    }
-  } else {
-    for (const [, cssVar] of TOKEN_CSS_VAR_KEYS) {
-      root.style.removeProperty(cssVar);
-    }
-  }
-
-  const sizePx = Math.min(24, Math.max(12, themeState.settings.proseFontSize || 16));
-  root.style.setProperty("--prose-font-size", `${sizePx}px`);
-  root.style.setProperty("--prose-line-height", `${Math.round(sizePx * 1.625)}px`);
-}
-
-function derivePreferenceFromTheme(themeState: ThemeStateDto): ThemePreference {
-  if (themeState.isMaterialYou) return "material-you";
-  if (themeState.isOledMode) return "darker";
-  if (!themeState.isDarkMode) return "paper-light";
-  return "reversi";
-}
-
 export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceStateDto>({
     hasProject: false,
@@ -205,9 +146,8 @@ export function App() {
   const [view, setView] = useState<AppView>("welcome");
   const [pluginsTab, setPluginsTab] = useState<PluginsScreenTab>("installed");
   const [activeModal, setActiveModal] = useState<ActiveModal>("none");
-  const [activePluginWindow, setActivePluginWindow] = useState<PluginWindowDescriptorDto | null>(
-    null,
-  );
+  const [openPluginSessions, setOpenPluginSessions] = useState<PluginFloatingSession[]>([]);
+  const nextPluginZRef = useRef(20);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [editorMode, setEditorMode] = useState<EditorMode>("rich");
@@ -842,13 +782,104 @@ export function App() {
     [handleUpdateSettings, plugins, showToast, themeState.settings],
   );
 
+  const openOrFocusPluginWindow = useCallback((win: PluginWindowDescriptorDto) => {
+    nextPluginZRef.current += 1;
+    const zIndex = nextPluginZRef.current;
+
+    setOpenPluginSessions((prev) => {
+      const existing = prev.find((s) => s.window.pluginId === win.pluginId);
+      if (existing) {
+        return prev.map((s) =>
+          s.window.pluginId === win.pluginId
+            ? { ...s, window: win, minimized: false, zIndex }
+            : s,
+        );
+      }
+      const offset = prev.length % 5;
+      const maxX = typeof window !== "undefined" ? Math.max(120, window.innerWidth - 460) : 600;
+      const maxY = typeof window !== "undefined" ? Math.max(64, window.innerHeight - 420) : 300;
+      return [
+        ...prev,
+        {
+          window: win,
+          x: Math.min(maxX, 104 + offset * 34),
+          y: Math.min(maxY, 72 + offset * 28),
+          width: 440,
+          height: 400,
+          zIndex,
+          minimized: false,
+          pinned: false,
+        },
+      ];
+    });
+  }, []);
+
+  const handleClosePluginSession = useCallback((pluginId: string) => {
+    setOpenPluginSessions((prev) =>
+      prev.filter((s) => s.window.pluginId !== pluginId || s.pinned),
+    );
+  }, []);
+
+  const handleFocusPluginSession = useCallback((pluginId: string) => {
+    nextPluginZRef.current += 1;
+    const zIndex = nextPluginZRef.current;
+    setOpenPluginSessions((prev) =>
+      prev.map((s) =>
+        s.window.pluginId === pluginId ? { ...s, zIndex } : s,
+      ),
+    );
+  }, []);
+
+  const handleMinimizePluginSession = useCallback((pluginId: string, minimized: boolean) => {
+    setOpenPluginSessions((prev) =>
+      prev.map((s) =>
+        s.window.pluginId === pluginId ? { ...s, minimized } : s,
+      ),
+    );
+  }, []);
+
+  const handleTogglePinPluginSession = useCallback((pluginId: string, pinned: boolean) => {
+    setOpenPluginSessions((prev) =>
+      prev.map((s) =>
+        s.window.pluginId === pluginId ? { ...s, pinned } : s,
+      ),
+    );
+  }, []);
+
+  const handleMovePluginSession = useCallback((pluginId: string, x: number, y: number) => {
+    setOpenPluginSessions((prev) =>
+      prev.map((s) => (s.window.pluginId === pluginId ? { ...s, x, y } : s)),
+    );
+  }, []);
+
+  const handleResizePluginSession = useCallback(
+    (pluginId: string, width: number, height: number) => {
+      setOpenPluginSessions((prev) =>
+        prev.map((s) =>
+          s.window.pluginId === pluginId ? { ...s, width, height } : s,
+        ),
+      );
+    },
+    [],
+  );
+
+  const handleUpdatePluginSessionWindow = useCallback(
+    (pluginId: string, nextWin: PluginWindowDescriptorDto) => {
+      setOpenPluginSessions((prev) =>
+        prev.map((s) =>
+          s.window.pluginId === pluginId ? { ...s, window: nextWin } : s,
+        ),
+      );
+    },
+    [],
+  );
+
   const handleRunPluginAction = useCallback(
     async (pluginId: string, funcName: string, selectedText?: string) => {
       try {
         const res = await api.runPluginAction(pluginId, funcName, selectedText);
         if (res.openWindow) {
-          setActivePluginWindow(res.openWindow);
-          setActiveModal("plugin-window");
+          openOrFocusPluginWindow(res.openWindow);
         }
         if (res.workspaceModified) {
           const ws = await api.getWorkspaceState();
@@ -865,16 +896,24 @@ export function App() {
         showToast(err instanceof Error ? err.message : String(err), "danger");
       }
     },
-    [applyWorkspace, showToast],
+    [applyWorkspace, openOrFocusPluginWindow, showToast],
   );
 
   const handleOpenPluginSession = useCallback(
     async (plugin: PluginInfoDto) => {
+      const existing = openPluginSessions.find((s) => s.window.pluginId === plugin.id);
+      if (existing) {
+        if (existing.minimized) {
+          handleMinimizePluginSession(plugin.id, false);
+        }
+        handleFocusPluginSession(plugin.id);
+        return;
+      }
+
       try {
         const win = await api.getPluginWindow(plugin.id);
         if (win) {
-          setActivePluginWindow(win);
-          setActiveModal("plugin-window");
+          openOrFocusPluginWindow(win);
           return;
         }
       } catch {
@@ -892,7 +931,14 @@ export function App() {
       setView("plugins");
       showToast(`Opened ${plugin.name} in Plugins`, "info");
     },
-    [handleRunPluginAction, showToast],
+    [
+      handleFocusPluginSession,
+      handleMinimizePluginSession,
+      handleRunPluginAction,
+      openOrFocusPluginWindow,
+      openPluginSessions,
+      showToast,
+    ],
   );
 
   const handleSidebarDestination = useCallback(
@@ -1008,8 +1054,10 @@ export function App() {
     [plugins],
   );
 
-  const activePluginWindowId =
-    activeModal === "plugin-window" ? (activePluginWindow?.pluginId ?? null) : null;
+  const openPluginIds = useMemo(
+    () => openPluginSessions.map((s) => s.window.pluginId),
+    [openPluginSessions],
+  );
 
   const surfaceThemeAttr =
     themeState.tokens.themeAttribute === "paper-light" ? "paper-light" : themeState.tokens.themeAttribute;
@@ -1124,7 +1172,7 @@ export function App() {
               pluginCount={plugins.length}
               plugins={plugins}
               pinnedPluginIds={themeState.settings.pinnedPluginIds ?? []}
-              activePluginId={activePluginWindowId}
+              activePluginIds={openPluginIds}
               onLaunchPlugin={(plugin) => void handleOpenPluginSession(plugin)}
               onTogglePinPlugin={(pluginId) => void handleTogglePinPlugin(pluginId)}
               onBrowsePluginSamples={() => {
@@ -1259,8 +1307,7 @@ export function App() {
             }}
             onNotify={(msg, tone) => showToast(msg, tone ?? "info")}
             onOpenPluginWindow={(win) => {
-              setActivePluginWindow(win);
-              setActiveModal("plugin-window");
+              openOrFocusPluginWindow(win);
             }}
           />
         )}
@@ -1337,6 +1384,11 @@ export function App() {
       <Ao3ImportModal
         open={activeModal === "ao3-import"}
         onClose={() => setActiveModal("none")}
+        hasActiveProject={workspace.hasProject}
+        onApplyWorkSkinCss={(css) => {
+          handleWorkSkinCssChange(css);
+          showToast("Applied Work Skin CSS to active project", "success");
+        }}
         onImported={(ws) => {
           applyWorkspace(ws, true);
           showToast(`Imported "${ws.metadata?.title ?? "AO3 Work"}"`, "success");
@@ -1350,11 +1402,15 @@ export function App() {
         onClose={() => setActiveModal("none")}
       />
 
-      <PluginWindowModal
-        open={activeModal === "plugin-window"}
-        windowData={activePluginWindow}
-        onClose={() => setActiveModal("none")}
-        onWindowUpdate={setActivePluginWindow}
+      <PluginWindowsLayer
+        sessions={openPluginSessions}
+        onCloseSession={handleClosePluginSession}
+        onFocusSession={handleFocusPluginSession}
+        onMinimizeSession={handleMinimizePluginSession}
+        onTogglePinSession={handleTogglePinPluginSession}
+        onMoveSession={handleMovePluginSession}
+        onResizeSession={handleResizePluginSession}
+        onUpdateSessionWindow={handleUpdatePluginSessionWindow}
         onExecutionResult={(res) => {
           if (res.workspaceModified) {
             void api.getWorkspaceState().then((ws) => applyWorkspace(ws, false));

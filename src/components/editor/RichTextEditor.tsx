@@ -20,6 +20,7 @@ import Link from "@tiptap/extension-link";
 import Image from "@tiptap/extension-image";
 import Placeholder from "@tiptap/extension-placeholder";
 import CharacterCount from "@tiptap/extension-character-count";
+import type { EditorSyncAnchor } from "./Ao3LivePreview";
 
 const WorkSkinSpan = Mark.create({
   name: "workSkinSpan",
@@ -100,6 +101,7 @@ export interface RichTextEditorHandle {
   focus: () => void;
   getScrollTop: () => number;
   setScrollTop: (top: number) => void;
+  scrollToBlock: (blockIndex?: number, ratio?: number) => void;
 }
 
 export interface RichTextEditorProps {
@@ -110,6 +112,7 @@ export interface RichTextEditorProps {
   active?: boolean;
   onChange: (html: string) => void;
   onCursorChange?: (line: number, col: number) => void;
+  onSyncAnchor?: (anchor: Omit<EditorSyncAnchor, "seq">) => void;
   onEditorReady?: (editor: Editor | null) => void;
   onTransaction?: () => void;
   onContextMenu?: (event: ReactMouseEvent<HTMLDivElement>) => void;
@@ -167,6 +170,20 @@ function computeLineCol(editor: Editor): { line: number; col: number } {
   return { line: foundLine, col: foundCol };
 }
 
+function findActiveBlockIndex(editor: Editor): number {
+  const { doc, selection } = editor.state;
+  const targetPos = selection.from;
+  let running = 0;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const childSize = doc.child(i).nodeSize;
+    if (targetPos <= running + childSize) {
+      return i;
+    }
+    running += childSize;
+  }
+  return Math.max(0, doc.childCount - 1);
+}
+
 function resolveProseFontStack(proseFont?: string): string {
   switch (proseFont) {
     case "Georgia":
@@ -193,6 +210,7 @@ export const RichTextEditor = forwardRef<
     active = true,
     onChange,
     onCursorChange,
+    onSyncAnchor,
     onEditorReady,
     onTransaction,
     onContextMenu,
@@ -205,12 +223,47 @@ export const RichTextEditor = forwardRef<
   const lastEmittedHtmlRef = useRef<string>(html);
   const onChangeRef = useRef(onChange);
   const onCursorChangeRef = useRef(onCursorChange);
+  const onSyncAnchorRef = useRef(onSyncAnchor);
   const onTransactionRef = useRef(onTransaction);
   const searchCursorIndexRef = useRef<number>(-1);
+  const suppressScrollEmitUntilRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
 
   onChangeRef.current = onChange;
   onCursorChangeRef.current = onCursorChange;
+  onSyncAnchorRef.current = onSyncAnchor;
   onTransactionRef.current = onTransaction;
+
+  const emitCaretAnchor = (instance: Editor, reason: "edit" | "cursor") => {
+    if (Date.now() < suppressScrollEmitUntilRef.current) return;
+    const blockIndex = findActiveBlockIndex(instance);
+    const scrollEl = scrollRef.current;
+    const maxScroll = scrollEl
+      ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+      : 0;
+    const ratio = scrollEl && maxScroll > 0 ? scrollEl.scrollTop / maxScroll : 0;
+    let viewportOffsetY = 40;
+    if (scrollEl) {
+      const proseEl = scrollEl.querySelector(".rich-manuscript-prose");
+      const blockEl = proseEl?.children[blockIndex] as HTMLElement | undefined;
+      if (blockEl) {
+        const diff =
+          blockEl.getBoundingClientRect().top -
+          scrollEl.getBoundingClientRect().top;
+        viewportOffsetY = Math.max(
+          12,
+          Math.min(Math.max(40, scrollEl.clientHeight - 36), diff),
+        );
+      }
+    }
+    onSyncAnchorRef.current?.({
+      source: "rich",
+      reason,
+      blockIndex,
+      ratio,
+      viewportOffsetY,
+    });
+  };
 
   const editor = useEditor({
     extensions: [
@@ -252,11 +305,13 @@ export const RichTextEditor = forwardRef<
       onChangeRef.current(nextHtml);
       const { line, col } = computeLineCol(instance);
       onCursorChangeRef.current?.(line, col);
+      emitCaretAnchor(instance, "edit");
     },
     onSelectionUpdate({ editor: instance }) {
       const { line, col } = computeLineCol(instance);
       onCursorChangeRef.current?.(line, col);
       onTransactionRef.current?.();
+      emitCaretAnchor(instance, "cursor");
     },
     onTransaction() {
       onTransactionRef.current?.();
@@ -566,6 +621,41 @@ export const RichTextEditor = forwardRef<
           scrollRef.current.scrollTop = top;
         }
       },
+
+      scrollToBlock(blockIndex?: number, ratio = 0) {
+        const scrollEl = scrollRef.current;
+        if (!scrollEl) return;
+        suppressScrollEmitUntilRef.current = Date.now() + 220;
+        const proseEl = scrollEl.querySelector(".rich-manuscript-prose");
+        if (
+          proseEl &&
+          blockIndex !== undefined &&
+          proseEl.children.length > 0
+        ) {
+          const idx = Math.max(
+            0,
+            Math.min(blockIndex, proseEl.children.length - 1),
+          );
+          const targetChild = proseEl.children[idx] as HTMLElement;
+          const scrollRect = scrollEl.getBoundingClientRect();
+          const targetTop =
+            targetChild.getBoundingClientRect().top -
+            scrollRect.top +
+            scrollEl.scrollTop -
+            24;
+          const clamped = Math.max(0, targetTop);
+          scrollEl.scrollTop = clamped;
+          savedScrollTopRef.current = clamped;
+          return;
+        }
+        const maxScroll = Math.max(
+          0,
+          scrollEl.scrollHeight - scrollEl.clientHeight,
+        );
+        const nextTop = Math.round(ratio * maxScroll);
+        scrollEl.scrollTop = nextTop;
+        savedScrollTopRef.current = nextTop;
+      },
     }),
     [editor],
   );
@@ -582,7 +672,40 @@ export const RichTextEditor = forwardRef<
       className="rich-editor-scroll"
       style={canvasStyle}
       onScroll={(e) => {
-        savedScrollTopRef.current = e.currentTarget.scrollTop;
+        const scrollEl = e.currentTarget;
+        savedScrollTopRef.current = scrollEl.scrollTop;
+        if (Date.now() < suppressScrollEmitUntilRef.current) return;
+        if (scrollRafRef.current !== null) return;
+        scrollRafRef.current = window.requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          if (Date.now() < suppressScrollEmitUntilRef.current) return;
+          const maxScroll = Math.max(
+            0,
+            scrollEl.scrollHeight - scrollEl.clientHeight,
+          );
+          const ratio = maxScroll > 0 ? scrollEl.scrollTop / maxScroll : 0;
+          const proseEl = scrollEl.querySelector(".rich-manuscript-prose");
+          const scrollRect = scrollEl.getBoundingClientRect();
+          let topBlockIndex: number | undefined;
+          let viewportOffsetY = 24;
+          if (proseEl) {
+            for (let i = 0; i < proseEl.children.length; i += 1) {
+              const rect = proseEl.children[i].getBoundingClientRect();
+              if (rect.bottom >= scrollRect.top + 16) {
+                topBlockIndex = i;
+                viewportOffsetY = Math.max(0, rect.top - scrollRect.top);
+                break;
+              }
+            }
+          }
+          onSyncAnchorRef.current?.({
+            source: "rich",
+            reason: "scroll",
+            blockIndex: topBlockIndex,
+            ratio,
+            viewportOffsetY,
+          });
+        });
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) {

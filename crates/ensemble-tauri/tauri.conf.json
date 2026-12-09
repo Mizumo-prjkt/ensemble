@@ -24,7 +24,7 @@
     ],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; frame-src 'self' blob: data:;",
-      "capabilities": ["default"]
+      "capabilities": ["default", "ao3-chrome"]
     }
   },
   "bundle": {

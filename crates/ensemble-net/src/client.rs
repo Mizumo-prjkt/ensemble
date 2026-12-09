@@ -8,6 +8,15 @@ use std::thread;
 
 pub struct Ao3Client;
 
+fn enc(segment: &str) -> String {
+    url::form_urlencoded::byte_serialize(segment.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
+const MAX_PAGES: u32 = 30;
+const PAGE_GAP: std::time::Duration = std::time::Duration::from_secs(6);
+
 impl Ao3Client {
     pub fn fetch_pseuds(session: &mut Ao3Session) -> Result<Vec<Ao3Pseud>, String> {
         if !session.is_authenticated() {
@@ -15,7 +24,7 @@ impl Ao3Client {
         }
         let url = format!(
             "https://archiveofourown.org/users/{}/pseuds",
-            session.username()
+            enc(session.username())
         );
         let html = session.authenticated_get(&url)?;
         Ok(Ao3Parser::parse_pseuds_list(&html))
@@ -29,28 +38,21 @@ impl Ao3Client {
         if !session.is_authenticated() {
             return Err("User is not authenticated with AO3.".to_string());
         }
-        let url = if !pseud.trim().is_empty() {
+        let user = enc(session.username());
+        let base = if !pseud.trim().is_empty() {
             format!(
                 "https://archiveofourown.org/users/{}/pseuds/{}/works",
-                session.username(),
-                pseud.trim()
+                user,
+                enc(pseud.trim())
             )
         } else {
-            format!(
-                "https://archiveofourown.org/users/{}/works",
-                session.username()
-            )
+            format!("https://archiveofourown.org/users/{}/works", user)
         };
-        let html = session.authenticated_get(&url)?;
-        let mut works = Ao3Parser::parse_works_list(&html);
+        let mut works = Self::fetch_paged_works(session, &base)?;
 
         if include_drafts {
-            let drafts_url = format!(
-                "https://archiveofourown.org/users/{}/drafts",
-                session.username()
-            );
-            if let Ok(d_html) = session.authenticated_get(&drafts_url) {
-                let mut drafts = Ao3Parser::parse_works_list(&d_html);
+            let drafts_url = format!("https://archiveofourown.org/users/{}/drafts", user);
+            if let Ok(mut drafts) = Self::fetch_paged_works(session, &drafts_url) {
                 for d in &mut drafts {
                     d.is_draft = true;
                 }
@@ -60,13 +62,34 @@ impl Ao3Client {
         Ok(works)
     }
 
+    fn fetch_paged_works(
+        session: &mut Ao3Session,
+        base: &str,
+    ) -> Result<Vec<Ao3WorkSummary>, String> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            if page > 1 {
+                thread::sleep(PAGE_GAP);
+            }
+            let html = session.authenticated_get(&format!("{}?page={}", base, page))?;
+            let items = Ao3Parser::parse_works_list(&html);
+            let has_next = String::from_utf8_lossy(&html).contains("rel=\"next\"");
+            let empty = items.is_empty();
+            all.extend(items);
+            if empty || !has_next {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
     pub fn fetch_work_skins(session: &mut Ao3Session) -> Result<Vec<Ao3WorkSkin>, String> {
         if !session.is_authenticated() {
             return Err("User is not authenticated with AO3.".to_string());
         }
         let url = format!(
-            "https://archiveofourown.org/users/{}/skins",
-            session.username()
+            "https://archiveofourown.org/users/{}/skins?skin_type=WorkSkin",
+            enc(session.username())
         );
         let html = session.authenticated_get(&url)?;
         Ok(Ao3Parser::parse_skins_list(&html))

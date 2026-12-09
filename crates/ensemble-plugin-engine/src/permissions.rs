@@ -1,7 +1,10 @@
+use crate::lexer::ScriptLexer;
+use crate::parser::{AstNode, ScriptParser};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginPermissions {
@@ -346,7 +349,7 @@ pub fn analyze_url_security(raw_url: &str) -> UrlSecurityAnalysis {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginScanReport {
     pub uses_editor_read: bool,
     pub uses_editor_write: bool,
@@ -356,6 +359,270 @@ pub struct PluginScanReport {
     pub detected_urls: Vec<String>,
     pub detected_domains: Vec<String>,
     pub url_security_findings: Vec<UrlSecurityAnalysis>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginStaticSecurityAudit {
+    pub sha256_hex: String,
+    pub byte_size: usize,
+    pub line_count: usize,
+    pub syntax_valid: bool,
+    pub syntax_error: Option<String>,
+    pub scan_report: PluginScanReport,
+    pub detected_apis: Vec<String>,
+    pub uses_multi_chapter_read: bool,
+    pub uses_work_skin_write: bool,
+    pub uses_http_get: bool,
+    pub uses_http_post: bool,
+    pub uses_http_inspect: bool,
+    pub uses_dynamic_urls: bool,
+    pub uses_plugin_ipc: bool,
+    pub runs_on_chapter_change: bool,
+    pub runs_top_level_code: bool,
+    pub toolbar_hooks: Vec<String>,
+    pub context_menu_hooks: Vec<String>,
+    pub risk_level: String,
+    pub risk_reasons: Vec<String>,
+    pub recommended_permissions: PluginPermissions,
+}
+
+#[derive(Default)]
+struct AuditWalkContext {
+    detected_apis: BTreeSet<String>,
+    uses_editor_read: bool,
+    uses_multi_chapter_read: bool,
+    uses_editor_write: bool,
+    uses_work_skin_write: bool,
+    uses_storage: bool,
+    uses_ui: bool,
+    uses_http_get: bool,
+    uses_http_post: bool,
+    uses_http_inspect: bool,
+    uses_dynamic_urls: bool,
+    uses_plugin_ipc: bool,
+    runs_on_chapter_change: bool,
+    runs_top_level_code: bool,
+    toolbar_hooks: Vec<String>,
+    context_menu_hooks: Vec<String>,
+}
+
+fn push_unique_hook(list: &mut Vec<String>, label: String) {
+    let trimmed = label.trim().to_string();
+    if !trimmed.is_empty() && !list.contains(&trimmed) {
+        list.push(trimmed);
+    }
+}
+
+fn walk_ast_for_audit(node: &AstNode, ctx: &mut AuditWalkContext) {
+    match node {
+        AstNode::Program { statements, .. } => {
+            for stmt in statements {
+                if !matches!(stmt, AstNode::FuncDef(_)) {
+                    ctx.runs_top_level_code = true;
+                }
+                walk_ast_for_audit(stmt, ctx);
+            }
+        }
+        AstNode::Block(block) => {
+            for stmt in &block.statements {
+                walk_ast_for_audit(stmt, ctx);
+            }
+        }
+        AstNode::FuncDef(fn_node) => {
+            for dec in &fn_node.decorators {
+                match dec.name.as_str() {
+                    "on_chapter_change" => ctx.runs_on_chapter_change = true,
+                    "on_message" => ctx.uses_plugin_ipc = true,
+                    "on_toolbar_click" => {
+                        let label = match dec.arguments.first() {
+                            Some(AstNode::StringExpr { value, .. }) if !value.trim().is_empty() => {
+                                value.clone()
+                            }
+                            _ => fn_node.name.clone(),
+                        };
+                        push_unique_hook(&mut ctx.toolbar_hooks, label);
+                    }
+                    "on_context_menu" => {
+                        let label = match dec.arguments.first() {
+                            Some(AstNode::StringExpr { value, .. }) if !value.trim().is_empty() => {
+                                value.clone()
+                            }
+                            _ => fn_node.name.clone(),
+                        };
+                        push_unique_hook(&mut ctx.context_menu_hooks, label);
+                    }
+                    _ => {}
+                }
+                for arg in &dec.arguments {
+                    walk_ast_for_audit(arg, ctx);
+                }
+            }
+            for stmt in &fn_node.body.statements {
+                walk_ast_for_audit(stmt, ctx);
+            }
+        }
+        AstNode::IfStmt {
+            branches,
+            else_branch,
+            ..
+        } => {
+            for (cond, block) in branches {
+                walk_ast_for_audit(cond, ctx);
+                for stmt in &block.statements {
+                    walk_ast_for_audit(stmt, ctx);
+                }
+            }
+            if let Some(block) = else_branch {
+                for stmt in &block.statements {
+                    walk_ast_for_audit(stmt, ctx);
+                }
+            }
+        }
+        AstNode::ForStmt { iterable, body, .. } => {
+            walk_ast_for_audit(iterable, ctx);
+            for stmt in &body.statements {
+                walk_ast_for_audit(stmt, ctx);
+            }
+        }
+        AstNode::WhileStmt {
+            condition, body, ..
+        } => {
+            walk_ast_for_audit(condition, ctx);
+            for stmt in &body.statements {
+                walk_ast_for_audit(stmt, ctx);
+            }
+        }
+        AstNode::ReturnStmt { value, .. } => {
+            if let Some(expr) = value {
+                walk_ast_for_audit(expr, ctx);
+            }
+        }
+        AstNode::BreakStmt { .. } | AstNode::ContinueStmt { .. } | AstNode::PassStmt { .. } => {}
+        AstNode::AssignStmt { value, .. } => {
+            walk_ast_for_audit(value, ctx);
+        }
+        AstNode::SubscriptAssignStmt {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            walk_ast_for_audit(target, ctx);
+            walk_ast_for_audit(index, ctx);
+            walk_ast_for_audit(value, ctx);
+        }
+        AstNode::MemberAssignStmt { target, value, .. } => {
+            walk_ast_for_audit(target, ctx);
+            walk_ast_for_audit(value, ctx);
+        }
+        AstNode::ExprStmt { expr, .. } => {
+            walk_ast_for_audit(expr, ctx);
+        }
+        AstNode::BinaryExpr { left, right, .. } => {
+            walk_ast_for_audit(left, ctx);
+            walk_ast_for_audit(right, ctx);
+        }
+        AstNode::UnaryExpr { expr, .. } => {
+            walk_ast_for_audit(expr, ctx);
+        }
+        AstNode::CallExpr {
+            callee, arguments, ..
+        } => {
+            if let AstNode::MemberExpr { target, member, .. } = callee.as_ref() {
+                if let AstNode::IdentifierExpr { name: ns, .. } = target.as_ref() {
+                    if matches!(
+                        ns.as_str(),
+                        "editor" | "storage" | "status" | "plugins" | "ui" | "http"
+                    ) {
+                        ctx.detected_apis.insert(format!("{}.{}", ns, member));
+                    }
+
+                    match ns.as_str() {
+                        "editor" => {
+                            if matches!(
+                                member.as_str(),
+                                "get_chapter_count"
+                                    | "get_chapter_info"
+                                    | "get_all_chapters"
+                                    | "get_chapter"
+                            ) {
+                                ctx.uses_multi_chapter_read = true;
+                                ctx.uses_editor_read = true;
+                            } else if member == "set_work_skin_css" {
+                                ctx.uses_work_skin_write = true;
+                                ctx.uses_editor_write = true;
+                            } else if member.starts_with("get_") {
+                                ctx.uses_editor_read = true;
+                            } else if member.starts_with("set_")
+                                || member.starts_with("insert_")
+                                || member == "replace_selection"
+                            {
+                                ctx.uses_editor_write = true;
+                            }
+                        }
+                        "storage" => ctx.uses_storage = true,
+                        "ui" => {
+                            ctx.uses_ui = true;
+                            if member == "register_context_menu" {
+                                if let Some(AstNode::StringExpr { value, .. }) = arguments.first() {
+                                    push_unique_hook(&mut ctx.context_menu_hooks, value.clone());
+                                }
+                            }
+                        }
+                        "plugins" => {
+                            if member == "send_message" {
+                                ctx.uses_plugin_ipc = true;
+                            }
+                        }
+                        "http" => match member.as_str() {
+                            "get" => {
+                                ctx.uses_http_get = true;
+                                if !matches!(arguments.first(), Some(AstNode::StringExpr { .. })) {
+                                    ctx.uses_dynamic_urls = true;
+                                }
+                            }
+                            "post" => {
+                                ctx.uses_http_post = true;
+                                if !matches!(arguments.first(), Some(AstNode::StringExpr { .. })) {
+                                    ctx.uses_dynamic_urls = true;
+                                }
+                            }
+                            "inspect_link" => ctx.uses_http_inspect = true,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            walk_ast_for_audit(callee, ctx);
+            for arg in arguments {
+                walk_ast_for_audit(arg, ctx);
+            }
+        }
+        AstNode::SubscriptExpr { target, index, .. } => {
+            walk_ast_for_audit(target, ctx);
+            walk_ast_for_audit(index, ctx);
+        }
+        AstNode::MemberExpr { target, .. } => {
+            walk_ast_for_audit(target, ctx);
+        }
+        AstNode::ListExpr { elements, .. } => {
+            for elem in elements {
+                walk_ast_for_audit(elem, ctx);
+            }
+        }
+        AstNode::DictExpr { entries, .. } => {
+            for (k, v) in entries {
+                walk_ast_for_audit(k, ctx);
+                walk_ast_for_audit(v, ctx);
+            }
+        }
+        AstNode::IdentifierExpr { .. }
+        | AstNode::NumberExpr { .. }
+        | AstNode::StringExpr { .. }
+        | AstNode::BooleanExpr { .. }
+        | AstNode::NoneExpr { .. } => {}
+    }
 }
 
 pub struct PluginScanner;
@@ -469,6 +736,164 @@ impl PluginScanner {
 
         report.detected_domains.sort();
         report
+    }
+
+    pub fn audit_script(source_code: &str) -> PluginStaticSecurityAudit {
+        let digest = Sha256::digest(source_code.as_bytes());
+        let sha256_hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        let byte_size = source_code.len();
+        let line_count = source_code.lines().count();
+
+        let mut scan_report = Self::scan_script(source_code);
+        let mut ctx = AuditWalkContext::default();
+        let mut syntax_valid = true;
+        let mut syntax_error = None;
+
+        let parse_res = (|| -> Result<AstNode, String> {
+            let mut lexer = ScriptLexer::new(source_code);
+            let tokens = lexer.tokenize().map_err(|e| e.to_string())?;
+            let mut parser = ScriptParser::new(tokens);
+            parser.parse_program().map_err(|e| e.to_string())
+        })();
+
+        match parse_res {
+            Ok(ast) => {
+                walk_ast_for_audit(&ast, &mut ctx);
+            }
+            Err(err) => {
+                syntax_valid = false;
+                syntax_error = Some(err);
+            }
+        }
+
+        if ctx.uses_editor_read {
+            scan_report.uses_editor_read = true;
+        }
+        if ctx.uses_editor_write {
+            scan_report.uses_editor_write = true;
+        }
+        if ctx.uses_storage {
+            scan_report.uses_storage = true;
+        }
+        if ctx.uses_ui {
+            scan_report.uses_ui = true;
+        }
+        if ctx.uses_http_get || ctx.uses_http_post {
+            scan_report.uses_network = true;
+        }
+
+        let has_url_violation = scan_report
+            .url_security_findings
+            .iter()
+            .any(|f| f.violation_summary.is_some());
+        let requests_outbound_http = ctx.uses_http_get || ctx.uses_http_post;
+
+        let mut risk_reasons = Vec::new();
+        if !syntax_valid {
+            risk_reasons.push("Script has syntax errors and cannot be loaded safely.".to_string());
+        }
+        if has_url_violation {
+            risk_reasons.push(
+                "Contains non-HTTPS or deceptive Unicode/IDN links that the sandbox blocks."
+                    .to_string(),
+            );
+        }
+        if scan_report.uses_editor_read && ctx.uses_http_post {
+            risk_reasons.push(
+                "Can read chapter content and send outbound HTTP POST requests.".to_string(),
+            );
+        }
+        if ctx.uses_dynamic_urls {
+            risk_reasons.push(
+                "Builds request URLs at runtime; only explicitly allowed HTTPS domains can be contacted."
+                    .to_string(),
+            );
+        }
+        if requests_outbound_http {
+            risk_reasons.push(
+                "Contains http.get or http.post calls; network access stays disabled unless you enable it."
+                    .to_string(),
+            );
+        }
+        if ctx.uses_multi_chapter_read {
+            risk_reasons.push(
+                "Reads across multiple chapters in your project, not just the active chapter."
+                    .to_string(),
+            );
+        }
+        if ctx.uses_work_skin_write {
+            risk_reasons.push("Can modify your project's #workskin CSS.".to_string());
+        }
+        if scan_report.uses_editor_write && !ctx.uses_work_skin_write {
+            risk_reasons.push("Can modify chapter HTML or chapter titles.".to_string());
+        }
+        if ctx.runs_on_chapter_change {
+            risk_reasons.push(
+                "Registers an @on_chapter_change hook that runs automatically when switching chapters."
+                    .to_string(),
+            );
+        }
+        if ctx.uses_plugin_ipc {
+            risk_reasons.push("Exchanges messages with other installed plugins.".to_string());
+        }
+
+        let risk_level = if !syntax_valid
+            || has_url_violation
+            || (scan_report.uses_editor_read && ctx.uses_http_post)
+        {
+            "alert".to_string()
+        } else if requests_outbound_http
+            || scan_report.uses_editor_write
+            || ctx.uses_multi_chapter_read
+            || ctx.uses_work_skin_write
+            || ctx.runs_on_chapter_change
+            || ctx.uses_plugin_ipc
+            || ctx.uses_dynamic_urls
+        {
+            "elevated".to_string()
+        } else {
+            "standard".to_string()
+        };
+
+        let mut allowed_domains = BTreeMap::new();
+        for domain in &scan_report.detected_domains {
+            allowed_domains.insert(domain.clone(), false);
+        }
+
+        let recommended_permissions = PluginPermissions {
+            allow_editor_read: scan_report.uses_editor_read,
+            allow_editor_write: scan_report.uses_editor_write,
+            allow_storage: scan_report.uses_storage,
+            allow_ui: scan_report.uses_ui
+                || !ctx.toolbar_hooks.is_empty()
+                || !ctx.context_menu_hooks.is_empty(),
+            allow_network: false,
+            allowed_domains,
+        };
+
+        PluginStaticSecurityAudit {
+            sha256_hex,
+            byte_size,
+            line_count,
+            syntax_valid,
+            syntax_error,
+            scan_report,
+            detected_apis: ctx.detected_apis.into_iter().collect(),
+            uses_multi_chapter_read: ctx.uses_multi_chapter_read,
+            uses_work_skin_write: ctx.uses_work_skin_write,
+            uses_http_get: ctx.uses_http_get,
+            uses_http_post: ctx.uses_http_post,
+            uses_http_inspect: ctx.uses_http_inspect,
+            uses_dynamic_urls: ctx.uses_dynamic_urls,
+            uses_plugin_ipc: ctx.uses_plugin_ipc,
+            runs_on_chapter_change: ctx.runs_on_chapter_change,
+            runs_top_level_code: ctx.runs_top_level_code,
+            toolbar_hooks: ctx.toolbar_hooks,
+            context_menu_hooks: ctx.context_menu_hooks,
+            risk_level,
+            risk_reasons,
+            recommended_permissions,
+        }
     }
 }
 

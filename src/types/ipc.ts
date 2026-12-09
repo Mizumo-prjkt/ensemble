@@ -164,6 +164,75 @@ export interface PluginPermissionScopeDto {
   kind: "chapter" | "network" | "sandbox" | "ui";
 }
 
+export interface PluginPermissionsDto {
+  allowEditorRead: boolean;
+  allowEditorWrite: boolean;
+  allowStorage: boolean;
+  allowUi: boolean;
+  allowNetwork: boolean;
+  allowedDomains: Record<string, boolean>;
+}
+
+export interface PluginUrlFindingDto {
+  rawUrl: string;
+  scheme: string;
+  isHttps: boolean;
+  host: string;
+  hasHomographOrNonAscii: boolean;
+  isPunycodeIdn: boolean;
+  characterIdRepresentation: string;
+  violationSummary: string | null;
+}
+
+export interface PluginCapabilityItemDto {
+  id: string;
+  title: string;
+  detail: string;
+  icon: string;
+  severity: "standard" | "elevated" | "alert";
+  permissionKey:
+    | "allowEditorRead"
+    | "allowEditorWrite"
+    | "allowStorage"
+    | "allowUi"
+    | "allowNetwork"
+    | null;
+  apis: string[];
+}
+
+export interface PluginSecurityReviewDto {
+  pluginId: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  sourceKind: "local" | "sample" | "installed";
+  sourceLabel: string;
+  sourcePath: string;
+  alreadyInstalled: boolean;
+  existingVersion: string | null;
+  sha256Hex: string;
+  byteSize: number;
+  lineCount: number;
+  syntaxValid: boolean;
+  syntaxError: string | null;
+  riskLevel: "standard" | "elevated" | "alert";
+  riskReasons: string[];
+  capabilities: PluginCapabilityItemDto[];
+  unusedCapabilities: string[];
+  hooks: string[];
+  usesNetwork: boolean;
+  usesHttpGet: boolean;
+  usesHttpPost: boolean;
+  usesHttpInspect: boolean;
+  usesDynamicUrls: boolean;
+  detectedDomains: string[];
+  urlFindings: PluginUrlFindingDto[];
+  recommendedPermissions: PluginPermissionsDto;
+  currentPermissions: PluginPermissionsDto | null;
+  sourcePreview: string;
+}
+
 export interface PluginInfoDto {
   id: string;
   name: string;
@@ -178,6 +247,8 @@ export interface PluginInfoDto {
   peakMemoryBytes: number;
   lastExecMs: number;
   allowedDomains: string[];
+  detectedDomains: string[];
+  permissions: PluginPermissionsDto;
   scopes: PluginPermissionScopeDto[];
   toolbarActions: { label: string; funcName: string }[];
   contextMenuActions: { label: string; funcName: string }[];
@@ -327,6 +398,33 @@ export interface Ao3WorkSkinDto {
   skinId: number;
   title: string;
   cssPreview: string;
+}
+
+export interface Ao3HtmlPreviewDto {
+  title: string;
+  author: string;
+  rating: string;
+  fandoms: string[];
+  tags: string[];
+  chapterCount: number;
+  totalWords: number;
+  hasWorkSkin: boolean;
+  workSkinCss: string;
+  sourceKind: string;
+  warnings: string[];
+}
+
+export interface Ao3WebviewStatusDto {
+  isOpen: boolean;
+  url: string;
+  title: string;
+  pageKind: "work" | "skin" | "works-list" | "login" | "other";
+  canImportWork: boolean;
+  canImportSkin: boolean;
+  suggestEntireWork: boolean;
+  hasCapturedDownload: boolean;
+  capturedDownloadFilename: string | null;
+  capturedDownloadPreview: Ao3HtmlPreviewDto | null;
 }
 
 export interface OsProcessTelemetryDto {

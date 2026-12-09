@@ -20,6 +20,7 @@ export interface WorkspaceSidebarProps {
   plugins?: PluginInfoDto[];
   pinnedPluginIds?: string[];
   activePluginId?: string | null;
+  activePluginIds?: string[];
   onLaunchPlugin?: (plugin: PluginInfoDto) => void;
   onTogglePinPlugin?: (pluginId: string) => void;
   onBrowsePluginSamples?: () => void;
@@ -72,6 +73,7 @@ export function WorkspaceSidebar({
   plugins = [],
   pinnedPluginIds = [],
   activePluginId = null,
+  activePluginIds = [],
   onLaunchPlugin,
   onTogglePinPlugin,
   onBrowsePluginSamples,
@@ -245,7 +247,9 @@ export function WorkspaceSidebar({
             <span className="workspace-rail__divider" aria-hidden="true" />
             <div className="workspace-rail__plugins" aria-label="Active plugin sessions">
               {enabledPlugins.slice(0, 4).map((plugin) => {
-                const isSessionActive = activePluginId === plugin.id;
+                const isSessionActive =
+                  activePluginId === plugin.id ||
+                  activePluginIds.includes(plugin.id);
                 const isPinned = pinnedPluginIds.includes(plugin.id);
                 const statusHint = isPinned ? "Pinned to toolbar" : "Active plugin";
                 return (
@@ -303,7 +307,9 @@ export function WorkspaceSidebar({
                       id: `rail-plug-${plugin.id}`,
                       label: plugin.name,
                       icon: "extension",
-                      checked: activePluginId === plugin.id,
+                      checked:
+                        activePluginId === plugin.id ||
+                        activePluginIds.includes(plugin.id),
                       onSelect: () => onLaunchPlugin(plugin),
                     }))}
                   />
@@ -521,7 +527,9 @@ export function WorkspaceSidebar({
               ) : (
                 <ul className="sidebar-plugin-list" role="list">
                   {enabledPlugins.map((plugin) => {
-                    const isSessionActive = activePluginId === plugin.id;
+                    const isSessionActive =
+                      activePluginId === plugin.id ||
+                      activePluginIds.includes(plugin.id);
                     const isPinned = pinnedPluginIds.includes(plugin.id);
                     const primaryHint =
                       plugin.toolbarActions[0]?.label ||

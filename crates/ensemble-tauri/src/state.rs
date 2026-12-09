@@ -5,7 +5,7 @@ use ensemble_net::Ao3Session;
 use ensemble_plugin_engine::PluginManager;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +45,16 @@ pub struct PluginWindowDescriptor {
     pub widgets: Vec<PluginWidgetDescriptor>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Ao3WebviewState {
+    pub is_open: bool,
+    pub current_url: String,
+    pub page_title: String,
+    pub pending_downloads: HashMap<String, PathBuf>,
+    pub last_downloaded_html: Option<String>,
+    pub last_downloaded_filename: Option<String>,
+}
+
 pub struct AppState {
     pub handler: Arc<McpHandler>,
     pub mcp_server: Arc<McpServer>,
@@ -52,6 +62,7 @@ pub struct AppState {
     pub plugin_manager: Arc<Mutex<PluginManager>>,
     pub plugin_windows: Arc<Mutex<BTreeMap<String, PluginWindowDescriptor>>>,
     pub ao3_session: Arc<Mutex<Ao3Session>>,
+    pub ao3_webview: Arc<Mutex<Ao3WebviewState>>,
     pub deleted_chapters_undo: Arc<Mutex<Vec<DeletedChapterEntry>>>,
 }
 
@@ -67,6 +78,7 @@ impl AppState {
             plugin_manager: Arc::new(Mutex::new(plugin_manager)),
             plugin_windows: Arc::new(Mutex::new(BTreeMap::new())),
             ao3_session: Arc::new(Mutex::new(Ao3Session::new())),
+            ao3_webview: Arc::new(Mutex::new(Ao3WebviewState::default())),
             deleted_chapters_undo: Arc::new(Mutex::new(Vec::new())),
         }
     }

@@ -8,7 +8,7 @@ import {
 } from "react";
 import { basicSetup } from "codemirror";
 import { Compartment, EditorState } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView, keymap, tooltips } from "@codemirror/view";
 import { html } from "@codemirror/lang-html";
 import { css } from "@codemirror/lang-css";
 import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
@@ -22,10 +22,12 @@ import {
   setSearchQuery,
 } from "@codemirror/search";
 import type { DiagnosticItemDto } from "../../types/ipc";
+import type { EditorSyncAnchor } from "./Ao3LivePreview";
 import type { SearchResultSummary } from "./RichTextEditor";
 
 export interface CodeEditorPaneHandle {
   jumpToLine: (line: number, col?: number) => void;
+  scrollToLine: (line?: number, ratio?: number) => void;
   findMatches: (query: string, matchCase: boolean) => SearchResultSummary;
   findNext: (query: string, matchCase: boolean) => SearchResultSummary;
   findPrev: (query: string, matchCase: boolean) => SearchResultSummary;
@@ -60,6 +62,7 @@ export interface CodeEditorPaneProps {
   ariaLabel?: string;
   onChange: (nextValue: string) => void;
   onCursorChange?: (line: number, col: number) => void;
+  onSyncAnchor?: (anchor: Omit<EditorSyncAnchor, "seq">) => void;
   onOpenFindReplace?: (withReplace: boolean) => void;
   onContextMenu?: (event: ReactMouseEvent<HTMLDivElement>) => void;
 }
@@ -137,9 +140,26 @@ const editorialCodeTheme = EditorView.theme({
   ".cm-tooltip": {
     backgroundColor: "var(--color-surface-elevated)",
     color: "var(--color-text-primary)",
-    border: "1px solid var(--color-border-subtle)",
-    borderRadius: "var(--radius-sm)",
+    border: "1px solid var(--color-border-outline)",
+    borderRadius: "var(--radius-md)",
     boxShadow: "var(--elevation-overlay)",
+    maxWidth: "min(340px, calc(100vw - 32px))",
+    maxHeight: "160px",
+    overflowY: "auto",
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
+    wordBreak: "break-word",
+    fontSize: "11.5px",
+    lineHeight: "16px",
+  },
+  ".cm-tooltip.cm-tooltip-lint": {
+    maxWidth: "min(340px, calc(100vw - 32px))",
+  },
+  ".cm-tooltip-lint .cm-diagnostic": {
+    padding: "6px 10px",
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
+    wordBreak: "break-word",
   },
   ".cm-panels": {
     backgroundColor: "var(--color-surface-container)",
@@ -237,6 +257,7 @@ export const CodeEditorPane = forwardRef<
     ariaLabel,
     onChange,
     onCursorChange,
+    onSyncAnchor,
     onOpenFindReplace,
     onContextMenu,
   },
@@ -250,10 +271,14 @@ export const CodeEditorPane = forwardRef<
   const savedScrollTopRef = useRef(0);
   const onChangeRef = useRef(onChange);
   const onCursorChangeRef = useRef(onCursorChange);
+  const onSyncAnchorRef = useRef(onSyncAnchor);
   const onOpenFindReplaceRef = useRef(onOpenFindReplace);
+  const suppressScrollEmitUntilRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
 
   onChangeRef.current = onChange;
   onCursorChangeRef.current = onCursorChange;
+  onSyncAnchorRef.current = onSyncAnchor;
   onOpenFindReplaceRef.current = onOpenFindReplace;
 
   useEffect(() => {
@@ -267,6 +292,7 @@ export const CodeEditorPane = forwardRef<
         basicSetup,
         languageCompartmentRef.current.of(langExt),
         lintGutter(),
+        tooltips({ position: "fixed" }),
         EditorView.lineWrapping,
         editorialCodeTheme,
         EditorView.contentAttributes.of({
@@ -310,6 +336,35 @@ export const CodeEditorPane = forwardRef<
               lineInfo.number,
               head - lineInfo.from + 1,
             );
+            if (
+              language === "html" &&
+              Date.now() >= suppressScrollEmitUntilRef.current
+            ) {
+              const scroller = update.view.scrollDOM;
+              const maxScroll = Math.max(
+                0,
+                scroller.scrollHeight - scroller.clientHeight,
+              );
+              const ratio = maxScroll > 0 ? scroller.scrollTop / maxScroll : 0;
+              const coords = update.view.coordsAtPos(head);
+              const scrollerRect = scroller.getBoundingClientRect();
+              const viewportOffsetY = coords
+                ? Math.max(
+                    12,
+                    Math.min(
+                      Math.max(40, scroller.clientHeight - 36),
+                      coords.top - scrollerRect.top,
+                    ),
+                  )
+                : 40;
+              onSyncAnchorRef.current?.({
+                source: "html",
+                reason: update.docChanged ? "edit" : "cursor",
+                line: lineInfo.number,
+                ratio,
+                viewportOffsetY,
+              });
+            }
           }
         }),
       ],
@@ -320,11 +375,42 @@ export const CodeEditorPane = forwardRef<
 
     const handleScroll = () => {
       savedScrollTopRef.current = view.scrollDOM.scrollTop;
+      if (
+        language !== "html" ||
+        Date.now() < suppressScrollEmitUntilRef.current
+      ) {
+        return;
+      }
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (Date.now() < suppressScrollEmitUntilRef.current) return;
+        const scroller = view.scrollDOM;
+        const scrollTop = scroller.scrollTop;
+        const block = view.lineBlockAtHeight(scrollTop);
+        const lineInfo = view.state.doc.lineAt(block.from);
+        const maxScroll = Math.max(
+          0,
+          scroller.scrollHeight - scroller.clientHeight,
+        );
+        const ratio = maxScroll > 0 ? scrollTop / maxScroll : 0;
+        onSyncAnchorRef.current?.({
+          source: "html",
+          reason: "scroll",
+          line: lineInfo.number,
+          ratio,
+          viewportOffsetY: block.top - scrollTop,
+        });
+      });
     };
     view.scrollDOM.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
       view.scrollDOM.removeEventListener("scroll", handleScroll);
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       view.destroy();
       viewRef.current = null;
     };
@@ -403,6 +489,31 @@ export const CodeEditorPane = forwardRef<
           effects: EditorView.scrollIntoView(pos, { y: "center" }),
         });
         view.focus();
+      },
+
+      scrollToLine(line?: number, ratio = 0) {
+        const view = viewRef.current;
+        if (!view) return;
+        suppressScrollEmitUntilRef.current = Date.now() + 220;
+        const scroller = view.scrollDOM;
+        if (line !== undefined && line >= 1) {
+          const clampedLine = Math.max(
+            1,
+            Math.min(line, view.state.doc.lines),
+          );
+          const pos = view.state.doc.line(clampedLine).from;
+          const block = view.lineBlockAt(pos);
+          scroller.scrollTop = block.top;
+          savedScrollTopRef.current = block.top;
+          return;
+        }
+        const maxScroll = Math.max(
+          0,
+          scroller.scrollHeight - scroller.clientHeight,
+        );
+        const nextTop = Math.round(ratio * maxScroll);
+        scroller.scrollTop = nextTop;
+        savedScrollTopRef.current = nextTop;
       },
 
       findMatches(query: string, matchCase: boolean): SearchResultSummary {

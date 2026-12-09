@@ -3,9 +3,9 @@ use crate::state::{AppState, PluginWidgetDescriptor, PluginWindowDescriptor};
 use ensemble_core::AppPaths;
 use ensemble_plugin_engine::{
     ChapterSummary, PluginActionType, PluginHostContext, PluginManager, PluginMetadata,
-    PluginPendingAction,
+    PluginPendingAction, PluginPermissions, PluginScanner, PluginStaticSecurityAudit,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,110 @@ pub struct PluginToolbarActionDto {
     pub func_name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPermissionsDto {
+    pub allow_editor_read: bool,
+    pub allow_editor_write: bool,
+    pub allow_storage: bool,
+    pub allow_ui: bool,
+    pub allow_network: bool,
+    pub allowed_domains: BTreeMap<String, bool>,
+}
+
+impl From<PluginPermissions> for PluginPermissionsDto {
+    fn from(p: PluginPermissions) -> Self {
+        Self {
+            allow_editor_read: p.allow_editor_read,
+            allow_editor_write: p.allow_editor_write,
+            allow_storage: p.allow_storage,
+            allow_ui: p.allow_ui,
+            allow_network: p.allow_network,
+            allowed_domains: p.allowed_domains,
+        }
+    }
+}
+
+impl From<PluginPermissionsDto> for PluginPermissions {
+    fn from(dto: PluginPermissionsDto) -> Self {
+        let mut domains = BTreeMap::new();
+        for (k, v) in dto.allowed_domains {
+            let clean = k.trim().to_lowercase();
+            if !clean.is_empty() {
+                domains.insert(clean, v);
+            }
+        }
+        Self {
+            allow_editor_read: dto.allow_editor_read,
+            allow_editor_write: dto.allow_editor_write,
+            allow_storage: dto.allow_storage,
+            allow_ui: dto.allow_ui,
+            allow_network: dto.allow_network,
+            allowed_domains: domains,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUrlFindingDto {
+    pub raw_url: String,
+    pub scheme: String,
+    pub is_https: bool,
+    pub host: String,
+    pub has_homograph_or_non_ascii: bool,
+    pub is_punycode_idn: bool,
+    pub character_id_representation: String,
+    pub violation_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCapabilityItemDto {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub icon: String,
+    pub severity: String,
+    pub permission_key: Option<String>,
+    pub apis: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSecurityReviewDto {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub source_kind: String,
+    pub source_label: String,
+    pub source_path: String,
+    pub already_installed: bool,
+    pub existing_version: Option<String>,
+    pub sha256_hex: String,
+    pub byte_size: usize,
+    pub line_count: usize,
+    pub syntax_valid: bool,
+    pub syntax_error: Option<String>,
+    pub risk_level: String,
+    pub risk_reasons: Vec<String>,
+    pub capabilities: Vec<PluginCapabilityItemDto>,
+    pub unused_capabilities: Vec<String>,
+    pub hooks: Vec<String>,
+    pub uses_network: bool,
+    pub uses_http_get: bool,
+    pub uses_http_post: bool,
+    pub uses_http_inspect: bool,
+    pub uses_dynamic_urls: bool,
+    pub detected_domains: Vec<String>,
+    pub url_findings: Vec<PluginUrlFindingDto>,
+    pub recommended_permissions: PluginPermissionsDto,
+    pub current_permissions: Option<PluginPermissionsDto>,
+    pub source_preview: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfoDto {
@@ -44,6 +148,8 @@ pub struct PluginInfoDto {
     pub peak_memory_bytes: usize,
     pub last_exec_ms: u64,
     pub allowed_domains: Vec<String>,
+    pub detected_domains: Vec<String>,
+    pub permissions: PluginPermissionsDto,
     pub scopes: Vec<PluginPermissionScopeDto>,
     pub toolbar_actions: Vec<PluginToolbarActionDto>,
     pub context_menu_actions: Vec<PluginToolbarActionDto>,
@@ -423,6 +529,8 @@ fn collect_installed_plugins(pm: &PluginManager) -> Vec<PluginInfoDto> {
                 peak_memory_bytes: meta.peak_memory_bytes,
                 last_exec_ms: meta.last_exec_ms,
                 allowed_domains,
+                detected_domains: meta.scan_report.detected_domains,
+                permissions: PluginPermissionsDto::from(meta.permissions),
                 scopes,
                 toolbar_actions,
                 context_menu_actions,
@@ -719,9 +827,481 @@ fn apply_pending_actions(
     }
 }
 
+fn sanitize_permissions_against_audit(
+    audit: &PluginStaticSecurityAudit,
+    requested: PluginPermissionsDto,
+) -> PluginPermissions {
+    let mut perms = PluginPermissions::from(requested);
+    for d in &audit.scan_report.detected_domains {
+        perms.allowed_domains.entry(d.clone()).or_insert(false);
+    }
+    for finding in &audit.scan_report.url_security_findings {
+        if finding.violation_summary.is_some() {
+            if !finding.parsed_host.is_empty() {
+                perms
+                    .allowed_domains
+                    .insert(finding.parsed_host.to_lowercase(), false);
+            }
+            if !finding.raw_host.is_empty() {
+                perms
+                    .allowed_domains
+                    .insert(finding.raw_host.to_lowercase(), false);
+            }
+        }
+    }
+    perms
+}
+
+fn truncate_source_preview(source_code: &str, max_bytes: usize) -> String {
+    if source_code.len() <= max_bytes {
+        return source_code.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !source_code.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n... [Source truncated for preview; total size exceeds 64 KB]",
+        &source_code[..end]
+    )
+}
+
+struct SecurityReviewInput<'a> {
+    plugin_id: &'a str,
+    source_code: &'a str,
+    source_kind: &'a str,
+    source_label: &'a str,
+    source_path: &'a str,
+    name_override: Option<&'a str>,
+    version_override: Option<&'a str>,
+    author_override: Option<&'a str>,
+    description_override: Option<&'a str>,
+}
+
+fn build_security_review_dto(
+    input: SecurityReviewInput<'_>,
+    pm: &PluginManager,
+) -> PluginSecurityReviewDto {
+    let SecurityReviewInput {
+        plugin_id,
+        source_code,
+        source_kind,
+        source_label,
+        source_path,
+        name_override,
+        version_override,
+        author_override,
+        description_override,
+    } = input;
+    let mut meta = PluginManager::parse_header_metadata(source_code, plugin_id, source_path);
+    if let Some(v) = name_override.filter(|s| !s.is_empty()) {
+        if meta.name == plugin_id {
+            meta.name = v.to_string();
+        }
+    }
+    if let Some(v) = version_override.filter(|s| !s.is_empty()) {
+        meta.version = v.to_string();
+    }
+    if let Some(v) = author_override.filter(|s| !s.is_empty()) {
+        if meta.author == "Local Author" {
+            meta.author = v.to_string();
+        }
+    }
+    if let Some(v) = description_override.filter(|s| !s.is_empty()) {
+        if meta.description.is_empty() {
+            meta.description = v.to_string();
+        }
+    }
+
+    let audit = PluginScanner::audit_script(source_code);
+    let installed_list = pm.plugins();
+    let existing = installed_list.iter().find(|p| p.id == plugin_id);
+    let already_installed = existing.is_some();
+    let existing_version = existing.map(|p| p.version.clone());
+    let current_permissions = existing.map(|p| PluginPermissionsDto::from(p.permissions.clone()));
+
+    let mut capabilities = Vec::new();
+    let mut unused_capabilities = Vec::new();
+
+    let editor_read_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| api.starts_with("editor.get_"))
+        .cloned()
+        .collect();
+    if audit.scan_report.uses_editor_read || !editor_read_apis.is_empty() {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "editor_read".to_string(),
+            title: "Read chapter and project text".to_string(),
+            detail: if audit.uses_multi_chapter_read {
+                "Reads across chapters in your open project, including titles, chapter count, text, or Work Skin CSS.".to_string()
+            } else {
+                "Reads the active chapter, including selected text, plain text, HTML, word count, or Work Skin CSS.".to_string()
+            },
+            icon: "visibility".to_string(),
+            severity: if audit.uses_multi_chapter_read || audit.uses_http_post {
+                "elevated".to_string()
+            } else {
+                "standard".to_string()
+            },
+            permission_key: Some("allowEditorRead".to_string()),
+            apis: editor_read_apis,
+        });
+    } else {
+        unused_capabilities.push("Read chapter text".to_string());
+    }
+
+    let editor_write_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| {
+            api.starts_with("editor.set_")
+                || api.starts_with("editor.insert_")
+                || api.as_str() == "editor.replace_selection"
+        })
+        .cloned()
+        .collect();
+    if audit.scan_report.uses_editor_write || !editor_write_apis.is_empty() {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "editor_write".to_string(),
+            title: if audit.uses_work_skin_write {
+                "Modify chapter HTML and Work Skin CSS".to_string()
+            } else {
+                "Modify chapter HTML or titles".to_string()
+            },
+            detail: if audit.uses_work_skin_write {
+                "Can insert or replace text in the active chapter and update your project's #workskin CSS.".to_string()
+            } else {
+                "Can insert, replace, or rewrite HTML content or the title of your active chapter.".to_string()
+            },
+            icon: "edit_note".to_string(),
+            severity: "elevated".to_string(),
+            permission_key: Some("allowEditorWrite".to_string()),
+            apis: editor_write_apis,
+        });
+    } else {
+        unused_capabilities.push("Modify chapter or Work Skin".to_string());
+    }
+
+    let storage_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| api.starts_with("storage."))
+        .cloned()
+        .collect();
+    if audit.scan_report.uses_storage || !storage_apis.is_empty() {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "storage".to_string(),
+            title: "Save plugin data locally".to_string(),
+            detail: "Stores key-value settings inside an isolated folder scoped only to this plugin.".to_string(),
+            icon: "database".to_string(),
+            severity: "standard".to_string(),
+            permission_key: Some("allowStorage".to_string()),
+            apis: storage_apis,
+        });
+    } else {
+        unused_capabilities.push("Local plugin storage".to_string());
+    }
+
+    let ui_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| api.starts_with("ui.") || api.starts_with("status."))
+        .cloned()
+        .collect();
+    if audit.scan_report.uses_ui
+        || !ui_apis.is_empty()
+        || !audit.toolbar_hooks.is_empty()
+        || !audit.context_menu_hooks.is_empty()
+    {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "ui".to_string(),
+            title: "Show plugin UI and toolbar actions".to_string(),
+            detail: "Creates floating sandbox windows, toolbar buttons, right-click Plugins menu entries, notifications, or status badges.".to_string(),
+            icon: "web_asset".to_string(),
+            severity: "standard".to_string(),
+            permission_key: Some("allowUi".to_string()),
+            apis: ui_apis,
+        });
+    } else {
+        unused_capabilities.push("Custom UI windows".to_string());
+    }
+
+    let http_net_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| api.as_str() == "http.get" || api.as_str() == "http.post")
+        .cloned()
+        .collect();
+    let requests_outbound_http = audit.uses_http_get || audit.uses_http_post;
+    if requests_outbound_http {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "network".to_string(),
+            title: "Contact external HTTPS servers".to_string(),
+            detail: if audit.uses_http_post {
+                "Attempts outbound HTTP GET or POST requests over HTTPS. Off by default until you enable network access and approve each domain.".to_string()
+            } else {
+                "Attempts outbound HTTP GET requests over HTTPS. Off by default until you enable network access and approve each domain.".to_string()
+            },
+            icon: "public".to_string(),
+            severity: if audit.uses_http_post && audit.scan_report.uses_editor_read {
+                "alert".to_string()
+            } else {
+                "elevated".to_string()
+            },
+            permission_key: Some("allowNetwork".to_string()),
+            apis: http_net_apis,
+        });
+    } else {
+        unused_capabilities.push("Outbound network".to_string());
+    }
+
+    if audit.uses_http_inspect {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "http_inspect".to_string(),
+            title: "Inspect URL strings locally".to_string(),
+            detail: "Checks URLs for non-HTTPS schemes and deceptive Unicode lookalike characters locally without opening a connection.".to_string(),
+            icon: "link".to_string(),
+            severity: "standard".to_string(),
+            permission_key: None,
+            apis: vec!["http.inspect_link".to_string()],
+        });
+    }
+
+    let ipc_apis: Vec<String> = audit
+        .detected_apis
+        .iter()
+        .filter(|api| api.starts_with("plugins."))
+        .cloned()
+        .collect();
+    if audit.uses_plugin_ipc || !ipc_apis.is_empty() {
+        capabilities.push(PluginCapabilityItemDto {
+            id: "plugin_ipc".to_string(),
+            title: "Communicate with other plugins".to_string(),
+            detail: "Sends or receives messages with other enabled plugins through the sandbox message router.".to_string(),
+            icon: "hub".to_string(),
+            severity: "elevated".to_string(),
+            permission_key: None,
+            apis: ipc_apis,
+        });
+    }
+
+    let mut hooks = Vec::new();
+    for label in &audit.toolbar_hooks {
+        hooks.push(format!("Toolbar action: {}", label));
+    }
+    for label in &audit.context_menu_hooks {
+        hooks.push(format!("Right-click Plugins menu: {}", label));
+    }
+    if audit.runs_on_chapter_change {
+        hooks.push("Automatic trigger: runs when switching chapters (@on_chapter_change)".to_string());
+    }
+    if audit.runs_top_level_code {
+        hooks.push("Startup script: executes top-level statements when loaded".to_string());
+    }
+
+    let url_findings = audit
+        .scan_report
+        .url_security_findings
+        .iter()
+        .map(|f| PluginUrlFindingDto {
+            raw_url: f.raw_url.clone(),
+            scheme: f.scheme.clone(),
+            is_https: f.is_https,
+            host: if !f.raw_host.is_empty() {
+                f.raw_host.clone()
+            } else {
+                f.parsed_host.clone()
+            },
+            has_homograph_or_non_ascii: f.has_homograph_or_non_ascii,
+            is_punycode_idn: f.is_punycode_idn,
+            character_id_representation: f.character_id_representation.clone(),
+            violation_summary: f.violation_summary.clone(),
+        })
+        .collect();
+
+    PluginSecurityReviewDto {
+        plugin_id: plugin_id.to_string(),
+        name: meta.name,
+        version: meta.version,
+        author: meta.author,
+        description: meta.description,
+        source_kind: source_kind.to_string(),
+        source_label: source_label.to_string(),
+        source_path: source_path.to_string(),
+        already_installed,
+        existing_version,
+        sha256_hex: audit.sha256_hex,
+        byte_size: audit.byte_size,
+        line_count: audit.line_count,
+        syntax_valid: audit.syntax_valid,
+        syntax_error: audit.syntax_error,
+        risk_level: audit.risk_level,
+        risk_reasons: audit.risk_reasons,
+        capabilities,
+        unused_capabilities,
+        hooks,
+        uses_network: requests_outbound_http || audit.scan_report.uses_network,
+        uses_http_get: audit.uses_http_get,
+        uses_http_post: audit.uses_http_post,
+        uses_http_inspect: audit.uses_http_inspect,
+        uses_dynamic_urls: audit.uses_dynamic_urls,
+        detected_domains: audit.scan_report.detected_domains,
+        url_findings,
+        recommended_permissions: PluginPermissionsDto::from(audit.recommended_permissions),
+        current_permissions,
+        source_preview: truncate_source_preview(source_code, 65_536),
+    }
+}
+
 #[tauri::command]
 pub fn list_installed_plugins(state: State<'_, AppState>) -> AppResult<Vec<PluginInfoDto>> {
     let pm = state.plugin_manager.lock();
+    Ok(collect_installed_plugins(&pm))
+}
+
+#[tauri::command]
+pub fn inspect_local_plugin(
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<PluginSecurityReviewDto> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("Plugin path cannot be empty".to_string()));
+    }
+    let file_path = Path::new(trimmed);
+    if !file_path.is_file() {
+        return Err(AppError::Validation(format!(
+            "Plugin file not found: {}",
+            trimmed
+        )));
+    }
+    let source = fs::read_to_string(file_path)?;
+    let plugin_id = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plugin");
+    let source_label = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local.er");
+
+    let pm = state.plugin_manager.lock();
+    Ok(build_security_review_dto(
+        SecurityReviewInput {
+            plugin_id,
+            source_code: &source,
+            source_kind: "local",
+            source_label,
+            source_path: trimmed,
+            name_override: None,
+            version_override: None,
+            author_override: None,
+            description_override: None,
+        },
+        &pm,
+    ))
+}
+
+#[tauri::command]
+pub fn inspect_sample_plugin(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<PluginSecurityReviewDto> {
+    let sample = BUILTIN_SAMPLE_PLUGINS
+        .iter()
+        .find(|item| item.id == plugin_id)
+        .ok_or_else(|| AppError::Plugin(format!("Sample plugin '{}' not found", plugin_id)))?;
+
+    let pm = state.plugin_manager.lock();
+    Ok(build_security_review_dto(
+        SecurityReviewInput {
+            plugin_id: sample.id,
+            source_code: sample.source,
+            source_kind: "sample",
+            source_label: sample.filename,
+            source_path: sample.filename,
+            name_override: Some(sample.name),
+            version_override: Some(sample.version),
+            author_override: Some(sample.author),
+            description_override: Some(sample.description),
+        },
+        &pm,
+    ))
+}
+
+#[tauri::command]
+pub fn inspect_installed_plugin(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<PluginSecurityReviewDto> {
+    let pm = state.plugin_manager.lock();
+    let meta = pm
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        .ok_or_else(|| AppError::Plugin(format!("Plugin '{}' is not installed", plugin_id)))?;
+
+    let file_path = Path::new(&meta.file_path);
+    let source = if !meta.file_path.is_empty() && file_path.is_file() {
+        fs::read_to_string(file_path)?
+    } else if let Some(sample) = BUILTIN_SAMPLE_PLUGINS.iter().find(|s| s.id == plugin_id) {
+        sample.source.to_string()
+    } else {
+        return Err(AppError::Plugin(format!(
+            "Source script file not found on disk for '{}'",
+            meta.name
+        )));
+    };
+
+    let source_label = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&meta.id);
+
+    Ok(build_security_review_dto(
+        SecurityReviewInput {
+            plugin_id: &meta.id,
+            source_code: &source,
+            source_kind: "installed",
+            source_label,
+            source_path: &meta.file_path,
+            name_override: Some(&meta.name),
+            version_override: Some(&meta.version),
+            author_override: Some(&meta.author),
+            description_override: Some(&meta.description),
+        },
+        &pm,
+    ))
+}
+
+#[tauri::command]
+pub fn update_plugin_permissions(
+    plugin_id: String,
+    permissions: PluginPermissionsDto,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<PluginInfoDto>> {
+    let mut pm = state.plugin_manager.lock();
+    let meta = pm
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        .ok_or_else(|| AppError::Plugin(format!("Plugin '{}' is not installed", plugin_id)))?;
+
+    let file_path = Path::new(&meta.file_path);
+    let audit = if !meta.file_path.is_empty() && file_path.is_file() {
+        fs::read_to_string(file_path)
+            .ok()
+            .map(|src| PluginScanner::audit_script(&src))
+    } else {
+        None
+    };
+
+    let sanitized = match audit {
+        Some(ref a) => sanitize_permissions_against_audit(a, permissions),
+        None => PluginPermissions::from(permissions),
+    };
+    pm.update_plugin_permissions(&plugin_id, sanitized);
     Ok(collect_installed_plugins(&pm))
 }
 
@@ -761,6 +1341,7 @@ pub fn list_sample_plugin_catalog(
 #[tauri::command]
 pub fn install_sample_plugin(
     plugin_id: String,
+    permissions: Option<PluginPermissionsDto>,
     on_progress: Channel<PluginInstallProgressEvent>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<PluginInfoDto>> {
@@ -789,8 +1370,13 @@ pub fn install_sample_plugin(
         stage: "Validating AST and sandbox permissions...".to_string(),
     });
 
+    let perms_override = permissions.map(|p| {
+        let audit = PluginScanner::audit_script(sample.source);
+        sanitize_permissions_against_audit(&audit, p)
+    });
+
     let mut pm = state.plugin_manager.lock();
-    if let Err(err) = pm.load_plugin_from_file(&dest_path) {
+    if let Err(err) = pm.load_plugin_from_file_with_permissions(&dest_path, perms_override) {
         let _ = on_progress.send(PluginInstallProgressEvent::Completed {
             plugin_id: sample.id.to_string(),
             success: false,
@@ -811,6 +1397,7 @@ pub fn install_sample_plugin(
 #[tauri::command]
 pub fn install_local_plugin(
     path: String,
+    permissions: Option<PluginPermissionsDto>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<PluginInfoDto>> {
     let trimmed = path.trim();
@@ -825,8 +1412,14 @@ pub fn install_local_plugin(
         )));
     }
 
+    let source = fs::read_to_string(file_path)?;
+    let perms_override = permissions.map(|p| {
+        let audit = PluginScanner::audit_script(&source);
+        sanitize_permissions_against_audit(&audit, p)
+    });
+
     let mut pm = state.plugin_manager.lock();
-    pm.load_plugin_from_file(file_path)
+    pm.load_plugin_from_file_with_permissions(file_path, perms_override)
         .map_err(AppError::Plugin)?;
     Ok(collect_installed_plugins(&pm))
 }

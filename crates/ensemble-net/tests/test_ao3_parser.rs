@@ -103,4 +103,69 @@ fn test_ao3_parser_full_suite() {
     assert!(UpdateChecker::is_version_newer("1.4.0", "1.3.0"));
     assert!(!UpdateChecker::is_version_newer("1.3.0", "1.3.0"));
     assert!(!UpdateChecker::is_version_newer("1.2.9", "1.3.0"));
+
+    // Test AO3 Downloaded single-chapter HTML with nested <div> blocks and AO3 download boilerplate <style>
+    let downloaded_single = concat!(
+        "<!DOCTYPE html><html><head>\n",
+        "<style type=\"text/css\">p.message { text-align: center; } .meta .tags { font-size: 0.9em; }</style>\n",
+        "</head><body>\n",
+        "<div id=\"preface\">\n",
+        "  <p class=\"message\">Posted originally on the <a href=\"https://archiveofourown.org/\">Archive of Our Own</a></p>\n",
+        "  <div class=\"meta\">\n",
+        "    <h1>Letter in the Bottle</h1>\n",
+        "    <div class=\"byline\">by <a rel=\"author\" href=\"/users/carrisa\">carrisa</a></div>\n",
+        "    <dl class=\"tags\">\n",
+        "      <dt>Rating:</dt><dd><a href=\"/tags/Teen\">Teen And Up Audiences</a></dd>\n",
+        "      <dt>Archive Warnings:</dt><dd><a href=\"/tags/No\">No Archive Warnings Apply</a></dd>\n",
+        "      <dt>Category:</dt><dd><a href=\"/tags/Gen\">Gen</a></dd>\n",
+        "      <dt>Fandom:</dt><dd><a href=\"/tags/Project%20Sekai\">Project SEKAI</a></dd>\n",
+        "      <dt>Additional Tags:</dt><dd><a href=\"/tags/Epistolary\">Epistolary</a></dd>\n",
+        "    </dl>\n",
+        "    <blockquote class=\"userstuff\"><p>A short note.</p></blockquote>\n",
+        "  </div>\n",
+        "</div>\n",
+        "<div id=\"chapters\" class=\"userstuff\">\n",
+        "  <div class=\"letter\"><p>Inner note</p></div>\n",
+        "  <p>Closing paragraph after nested div.</p>\n",
+        "</div>\n",
+        "</body></html>"
+    );
+    let dl_single_parsed = Ao3Parser::parse_full_work(downloaded_single.as_bytes());
+    assert_eq!(dl_single_parsed.summary.title, "Letter in the Bottle");
+    assert_eq!(dl_single_parsed.summary.pseud, "carrisa");
+    assert_eq!(dl_single_parsed.summary.rating, "Teen And Up Audiences");
+    assert_eq!(dl_single_parsed.summary.fandoms, vec!["Project SEKAI"]);
+    assert_eq!(dl_single_parsed.summary.tags, vec!["Epistolary"]);
+    assert!(dl_single_parsed.work_skin_css.is_empty());
+    assert_eq!(dl_single_parsed.chapters.len(), 1);
+    assert!(dl_single_parsed.chapters[0].body_html.contains("Closing paragraph after nested div."));
+
+    // Test AO3 Downloaded multi-chapter HTML + custom #workskin style
+    let downloaded_multi = concat!(
+        "<!DOCTYPE html><html><head>\n",
+        "<style type=\"text/css\">p.message { text-align: center; } .meta .tags { font-size: 0.9em; }</style>\n",
+        "<style type=\"text/css\">#workskin .sms { border-radius: 12px; }</style>\n",
+        "</head><body>\n",
+        "<div id=\"preface\"><div class=\"meta\"><h1>Two Parts</h1><div class=\"byline\">by <a rel=\"author\">miku</a></div></div></div>\n",
+        "<div id=\"chapters\">\n",
+        "  <div class=\"meta group\"><h2 class=\"heading\">Opening</h2></div>\n",
+        "  <div class=\"userstuff\"><div class=\"sms\"><p>Ping</p></div><p>First body.</p></div>\n",
+        "  <div class=\"meta group\"><h2 class=\"heading\">Chapter 2: Encore</h2></div>\n",
+        "  <div class=\"userstuff\"><p>Second body.</p></div>\n",
+        "</div>\n",
+        "</body></html>"
+    );
+    let dl_multi_parsed = Ao3Parser::parse_full_work(downloaded_multi.as_bytes());
+    assert_eq!(dl_multi_parsed.summary.title, "Two Parts");
+    assert_eq!(dl_multi_parsed.work_skin_css, "#workskin .sms { border-radius: 12px; }");
+    assert_eq!(dl_multi_parsed.chapters.len(), 2);
+    assert_eq!(dl_multi_parsed.chapters[0].title, "Opening");
+    assert!(dl_multi_parsed.chapters[0].body_html.contains("First body."));
+    assert_eq!(dl_multi_parsed.chapters[1].title, "Encore");
+    assert!(dl_multi_parsed.chapters[1].body_html.contains("Second body."));
+
+    // Test saved AO3 Work Skin page with HTML-escaped CSS
+    let skin_html = "<html><body><div id=\"main\"><pre>#workskin &gt; .callout { color: #990000; }</pre></div></body></html>";
+    let decoded_css = Ao3Parser::extract_work_skin_css(skin_html);
+    assert_eq!(decoded_css, "#workskin > .callout { color: #990000; }");
 }
