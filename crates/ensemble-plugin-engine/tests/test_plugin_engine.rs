@@ -450,4 +450,62 @@ fn test_plugin_engine_full_suite() {
         assert!(pm.uninstall_plugin("temp_uninstall_test").is_ok());
         assert!(!temp_er_path.exists());
     }
+
+    // 10. Test @on_context_menu decorator and ui.register_context_menu API
+    {
+        let ctx_script = concat!(
+            "# @name: Context Menu Helper\n",
+            "# @version: 1.0.0\n",
+            "\n",
+            "@on_context_menu(\"Wrap Selection in Italic\")\n",
+            "def wrap_italic():\n",
+            "    sel = editor.get_selection()\n",
+            "    editor.replace_selection(\"<em>\" + sel + \"</em>\")\n",
+            "\n",
+            "def count_selection():\n",
+            "    sel = editor.get_selection()\n",
+            "    status.set_badge(\"Selected \" + str(len(sel)) + \" chars\")\n",
+            "\n",
+            "ui.register_context_menu(\"Count Selection\", \"count_selection\")\n",
+        );
+
+        assert!(
+            pm.load_plugin_from_source(
+                "plugin_ctx_menu",
+                "Context Menu Helper",
+                ctx_script,
+                "",
+                "uidp_ctx_menu"
+            )
+            .is_ok()
+        );
+
+        let ctx_actions: Vec<_> = pm
+            .context_menu_actions()
+            .into_iter()
+            .filter(|a| a.plugin_id == "plugin_ctx_menu")
+            .collect();
+        assert_eq!(ctx_actions.len(), 2);
+        assert_eq!(ctx_actions[0].label, "Wrap Selection in Italic");
+        assert_eq!(ctx_actions[0].func_name, "wrap_italic");
+        assert_eq!(ctx_actions[1].label, "Count Selection");
+        assert_eq!(ctx_actions[1].func_name, "count_selection");
+
+        let _ = pm.take_emitted_actions();
+        let ctx = PluginHostContext {
+            selected_text: "hello".to_string(),
+            ..Default::default()
+        };
+        pm.trigger_plugin_action("plugin_ctx_menu", "wrap_italic", &ctx);
+        let acts = pm.take_emitted_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].action_type, PluginActionType::ReplaceSelection);
+        assert_eq!(acts[0].payload, "<em>hello</em>");
+
+        pm.trigger_plugin_action("plugin_ctx_menu", "count_selection", &ctx);
+        let acts2 = pm.take_emitted_actions();
+        assert_eq!(acts2.len(), 1);
+        assert_eq!(acts2[0].action_type, PluginActionType::ShowStatusBadge);
+        assert_eq!(acts2[0].payload, "Selected 5 chars");
+    }
 }

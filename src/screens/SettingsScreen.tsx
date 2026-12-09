@@ -23,6 +23,7 @@ export interface SettingsScreenProps {
   onCopyMcpEndpoint: () => void;
   onOpenPlugins?: () => void;
   onOpenMarketplace?: () => void;
+  showHeaderBack?: boolean;
 }
 
 type SettingsCategoryId =
@@ -210,6 +211,7 @@ export function SettingsScreen({
   onCopyMcpEndpoint,
   onOpenPlugins,
   onOpenMarketplace,
+  showHeaderBack = true,
 }: SettingsScreenProps) {
   const searchInputId = useId();
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>("appearance");
@@ -357,9 +359,11 @@ export function SettingsScreen({
     <div className="settings-screen">
       <header className="settings-topbar">
         <div className="settings-topbar__left">
-          <Button variant="tonal" size="sm" icon="arrow_back" onClick={onBackToEditor}>
-            {hasActiveProject ? "Back to Editor" : "Back to Welcome"}
-          </Button>
+          {showHeaderBack && (
+            <Button variant="tonal" size="sm" icon="arrow_back" onClick={onBackToEditor}>
+              {hasActiveProject ? "Back to Editor" : "Back to Welcome"}
+            </Button>
+          )}
           <div className="settings-topbar__titles">
             <h1 className="settings-topbar__heading">Settings & Preferences</h1>
           </div>
@@ -840,8 +844,8 @@ export function SettingsScreen({
                       </Button>
                     )}
                     {onOpenMarketplace && (
-                      <Button variant="outlined" icon="storefront" onClick={onOpenMarketplace}>
-                        Open Plugin Marketplace
+                      <Button variant="outlined" icon="science" onClick={onOpenMarketplace}>
+                        Browse Sample Plugins
                       </Button>
                     )}
                   </div>

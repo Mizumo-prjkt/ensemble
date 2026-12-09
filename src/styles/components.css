@@ -502,7 +502,23 @@
   flex: 1;
 }
 
+.m3-context-menu__label-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
 .m3-context-menu__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m3-context-menu__submeta {
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--color-text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -546,7 +562,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 2px 0;
-  max-height: 180px;
+  max-height: 240px;
   overflow-y: auto;
 }
 

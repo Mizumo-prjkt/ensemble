@@ -28,12 +28,12 @@ import { SplitPillButton } from "../components/ui/SplitPillButton";
 import { SwitchControl } from "../components/ui/SwitchControl";
 import "../styles/plugins.css";
 
-export type PluginsScreenTab = "marketplace" | "installed" | "security";
+export type PluginsScreenTab = "marketplace" | "samples" | "installed" | "security";
 
-type CategoryFilter = "All Plugins" | "Formatting" | "AO3 Export" | "Lore & Notes" | "Work Skins";
+type CategoryFilter = "All Samples" | "Formatting" | "AO3 Export" | "Lore & Notes" | "Work Skins";
 
 const CATEGORY_FILTERS: CategoryFilter[] = [
-  "All Plugins",
+  "All Samples",
   "Formatting",
   "AO3 Export",
   "Lore & Notes",
@@ -44,7 +44,10 @@ const DEFAULT_REPO_URL = "https://plugins.ensemble-ao3.org";
 
 export interface PluginsScreenProps {
   onBack?: () => void;
+  showHeaderBack?: boolean;
   initialTab?: PluginsScreenTab;
+  pinnedPluginIds?: string[];
+  onTogglePinPlugin?: (pluginId: string) => void;
   onPluginsChanged?: (plugins: PluginInfoDto[]) => void;
   onWorkspaceUpdated?: () => void;
   onNotify?: (message: string, tone?: "info" | "success" | "warning" | "danger") => void;
@@ -96,7 +99,10 @@ function validateHttpsRepoUrl(raw: string): string | null {
 
 export function PluginsScreen({
   onBack,
-  initialTab = "marketplace",
+  showHeaderBack = true,
+  initialTab = "installed",
+  pinnedPluginIds = [],
+  onTogglePinPlugin,
   onPluginsChanged,
   onWorkspaceUpdated,
   onNotify,
@@ -109,7 +115,7 @@ export function PluginsScreen({
 
   const [activeTab, setActiveTab] = useState<PluginsScreenTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("All Plugins");
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("All Samples");
 
   const [plugins, setPlugins] = useState<PluginInfoDto[]>([]);
   const [catalog, setCatalog] = useState<SamplePluginCatalogItemDto[]>([]);
@@ -190,7 +196,7 @@ export function PluginsScreen({
 
   const filteredCatalog = useMemo(() => {
     return catalog.filter((item) => {
-      if (categoryFilter !== "All Plugins" && item.category !== categoryFilter) {
+      if (categoryFilter !== "All Samples" && item.category !== categoryFilter) {
         return false;
       }
       if (!normalizedQuery) return true;
@@ -471,8 +477,9 @@ export function PluginsScreen({
   };
 
   const tabs: { id: PluginsScreenTab; label: string; icon: string }[] = [
-    { id: "marketplace", label: "Marketplace", icon: "storefront" },
     { id: "installed", label: `Installed (${plugins.length})`, icon: "extension" },
+    { id: "samples", label: `Samples (${catalog.length})`, icon: "science" },
+    { id: "marketplace", label: "Marketplace", icon: "storefront" },
     { id: "security", label: "Security & Permissions", icon: "verified_user" },
   ];
 
@@ -497,7 +504,7 @@ export function PluginsScreen({
       <header className="plugins-header">
         <div className="plugins-header__top">
           <div className="plugins-header__title-row">
-            {onBack && (
+            {onBack && showHeaderBack && (
               <Button
                 variant="text"
                 size="sm"
@@ -510,12 +517,24 @@ export function PluginsScreen({
             <div className="plugins-header__heading-group">
               <h1 className="plugins-header__title">Plugins & Marketplace</h1>
               <p className="plugins-header__subtitle">
-                Local-first .er script extensions executed inside the Rust AST sandbox
+                Installed .er extensions, bundled samples, and sandbox permissions
               </p>
             </div>
           </div>
 
           <div className="plugins-header__actions">
+            {(syncing || activeInstallCount > 0) && (
+              <M3LoadingIndicator
+                size="compact"
+                contained={false}
+                label={
+                  activeInstallCount > 0
+                    ? "Installing sample..."
+                    : "Refreshing..."
+                }
+              />
+            )}
+
             <ContextualPillPopover
               icon={quarantinedCount > 0 ? "warning" : "verified_user"}
               label={quarantinedCount > 0 ? `Quarantine (${quarantinedCount})` : "Sandbox Active"}
@@ -530,7 +549,7 @@ export function PluginsScreen({
               actions={[
                 {
                   id: "sandbox-refresh",
-                  label: "Refresh Catalog & Plugins",
+                  label: "Refresh Samples & Plugins",
                   icon: "refresh",
                   onSelect: () => void loadData(true),
                 },
@@ -563,15 +582,21 @@ export function PluginsScreen({
                   onSelect: () => void handleInstallLocal(),
                 },
                 {
+                  id: "browse-samples",
+                  label: "Browse Bundled Samples",
+                  icon: "science",
+                  onSelect: () => setActiveTab("samples"),
+                },
+                {
                   id: "configure-repo-url",
-                  label: "Configure Marketplace Repo URL...",
+                  label: "Configure Repository URL...",
                   icon: "link",
                   onSelect: handleOpenRepoConfig,
                 },
                 { type: "divider", id: "div-1" },
                 {
                   id: "refresh-catalog",
-                  label: "Sync Catalog Index",
+                  label: "Refresh Installed & Samples",
                   icon: "refresh",
                   onSelect: () => void loadData(true),
                 },
@@ -611,50 +636,36 @@ export function PluginsScreen({
             })}
           </div>
 
-          <div className="plugins-search">
-            <label htmlFor={searchInputId} className="sr-only">
-              Filter plugins
-            </label>
-            <Icon name="search" size={16} className="plugins-search__icon" />
-            <input
-              id={searchInputId}
-              type="search"
-              className="plugins-search__input"
-              placeholder="Filter plugins..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <Button
-                variant="icon"
-                size="sm"
-                icon="close"
-                aria-label="Clear plugin filter"
-                onClick={() => setSearchQuery("")}
+          {activeTab !== "marketplace" && (
+            <div className="plugins-search">
+              <label htmlFor={searchInputId} className="sr-only">
+                Filter plugins
+              </label>
+              <Icon name="search" size={16} className="plugins-search__icon" />
+              <input
+                id={searchInputId}
+                type="search"
+                className="plugins-search__input"
+                placeholder={activeTab === "samples" ? "Filter samples..." : "Filter plugins..."}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
               />
-            )}
-          </div>
+              {searchQuery && (
+                <Button
+                  variant="icon"
+                  size="sm"
+                  icon="close"
+                  aria-label="Clear plugin filter"
+                  onClick={() => setSearchQuery("")}
+                />
+              )}
+            </div>
+          )}
         </div>
       </header>
 
       <div className="plugins-scroll">
         <div className="plugins-content">
-          <div className="plugins-security-banner" role="note" aria-label="Sandbox security guarantees">
-            <div className="plugins-security-banner__icon">
-              <Icon name="shield" size={20} />
-            </div>
-            <div className="plugins-security-banner__body">
-              <div className="plugins-security-banner__title">
-                Sandboxed Execution: <code>#![forbid(unsafe_code)]</code> AST Engine &amp; HTTPS Quarantine
-              </div>
-              <p className="plugins-security-banner__text">
-                Every <code>.er</code> plugin runs in <code>ensemble-plugin-engine</code> with a strict
-                64 MB memory cap, zero filesystem access outside isolated plugin storage, and automatic
-                HTTPS domain quarantine for unapproved network requests.
-              </p>
-            </div>
-          </div>
-
           {actionBanner && (
             <div
               className={`plugins-inline-banner is-${actionBanner.tone}`}
@@ -704,10 +715,59 @@ export function PluginsScreen({
                   aria-labelledby="plugins-tab-marketplace"
                   className="plugins-panel"
                 >
+                  <div className="marketplace-coming-soon">
+                    <div className="marketplace-coming-soon__icon" aria-hidden="true">
+                      <Icon name="storefront" size={32} />
+                    </div>
+                    <h2 className="marketplace-coming-soon__title">
+                      Plugin Marketplace: Coming soon
+                    </h2>
+                    <p className="marketplace-coming-soon__desc">
+                      The curated online extension directory is still under construction. You can try
+                      the bundled <code>.er</code> extensions in Samples or load your own local{" "}
+                      <code>.er</code> script right now.
+                    </p>
+                    <div className="marketplace-coming-soon__actions">
+                      <Button
+                        variant="primary"
+                        size="md"
+                        icon="science"
+                        onClick={() => setActiveTab("samples")}
+                      >
+                        Browse Samples ({catalog.length})
+                      </Button>
+                      <Button
+                        variant="tonal"
+                        size="md"
+                        icon="upload_file"
+                        onClick={() => void handleInstallLocal()}
+                      >
+                        Install Local .er File
+                      </Button>
+                      <Button
+                        variant="text"
+                        size="md"
+                        icon="link"
+                        onClick={handleOpenRepoConfig}
+                      >
+                        Configure Repo URL
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "samples" && (
+                <div
+                  id="plugins-panel-samples"
+                  role="tabpanel"
+                  aria-labelledby="plugins-tab-samples"
+                  className="plugins-panel"
+                >
                   <div
                     className="plugins-category-bar"
                     role="group"
-                    aria-label="Plugin categories"
+                    aria-label="Sample plugin categories"
                   >
                     {CATEGORY_FILTERS.map((category) => {
                       const active = categoryFilter === category;
@@ -729,11 +789,11 @@ export function PluginsScreen({
                     <EmptyStateCard
                       icon="search_off"
                       title="No matching sample plugins"
-                      description="No sample catalog plugins match your current category or search query."
+                      description="No bundled sample scripts match your current category or search query."
                       actionLabel="Reset Filters"
                       actionIcon="filter_alt_off"
                       onAction={() => {
-                        setCategoryFilter("All Plugins");
+                        setCategoryFilter("All Samples");
                         setSearchQuery("");
                       }}
                     />
@@ -744,6 +804,7 @@ export function PluginsScreen({
                         const isInstalled = item.installed || Boolean(installedPlugin);
                         const installProgress = installingMap[item.id];
                         const isBusy = busyPluginId === item.id;
+                        const isPinned = pinnedPluginIds.includes(item.id);
 
                         return (
                           <article key={item.id} className="plugin-card">
@@ -752,7 +813,7 @@ export function PluginsScreen({
                                 <h2 className="plugin-card__name">{item.name}</h2>
                                 <div className="plugin-card__meta">
                                   <span className="plugin-card__version">
-                                    v{item.version} · Sample Catalog
+                                    v{item.version} · Bundled Sample
                                   </span>
                                   <span className="plugin-card__dot" aria-hidden="true">
                                     ·
@@ -795,6 +856,17 @@ export function PluginsScreen({
                                     <span>Installed</span>
                                   </span>
                                   <div className="plugin-card__footer-actions">
+                                    {onTogglePinPlugin && (
+                                      <Button
+                                        variant={isPinned ? "tonal" : "outlined"}
+                                        size="sm"
+                                        icon="push_pin"
+                                        aria-pressed={isPinned}
+                                        onClick={() => onTogglePinPlugin(item.id)}
+                                      >
+                                        {isPinned ? "Pinned" : "Pin"}
+                                      </Button>
+                                    )}
                                     {installedPlugin && installedPlugin.toolbarActions.length > 0 ? (
                                       <Button
                                         variant="outlined"
@@ -831,7 +903,7 @@ export function PluginsScreen({
                                 <>
                                   <span className="plugin-card__filename">{item.filename}</span>
                                   <SplitPillButton
-                                    label="Install"
+                                    label="Install Sample"
                                     icon="download"
                                     variant="tonal"
                                     size="sm"
@@ -840,7 +912,7 @@ export function PluginsScreen({
                                     items={[
                                       {
                                         id: `${item.id}-install-sample`,
-                                        label: "Install Sample Plugin",
+                                        label: "Install Bundled Sample",
                                         icon: "download",
                                         onSelect: () => void handleInstallSample(item.id),
                                       },
@@ -876,10 +948,10 @@ export function PluginsScreen({
                     <EmptyStateCard
                       icon="extension_off"
                       title="No plugins installed"
-                      description="Install a built-in sample script from the Marketplace or load a local .er file inside Ensemble's AST sandbox."
-                      actionLabel="Browse Marketplace"
-                      actionIcon="storefront"
-                      onAction={() => setActiveTab("marketplace")}
+                      description="Install a bundled sample script from Samples or load a local .er file inside Ensemble's AST sandbox."
+                      actionLabel="Browse Samples"
+                      actionIcon="science"
+                      onAction={() => setActiveTab("samples")}
                       secondaryLabel="Install Local .er"
                       onSecondary={() => void handleInstallLocal()}
                     />
@@ -896,6 +968,9 @@ export function PluginsScreen({
                     <div className="plugins-installed-list">
                       {filteredInstalled.map((plugin) => {
                         const isBusy = busyPluginId === plugin.id;
+                        const isPinned = pinnedPluginIds.includes(plugin.id);
+                        const hasCtxActions =
+                          plugin.contextMenuActions.length > 0 || plugin.toolbarActions.length > 0;
                         return (
                           <article key={plugin.id} className="installed-plugin-card">
                             <div className="installed-plugin-card__main">
@@ -973,6 +1048,12 @@ export function PluginsScreen({
                                       : "Offline only"}
                                   </span>
                                 </span>
+                                {hasCtxActions && (
+                                  <span className="plugin-scope-chip is-ui">
+                                    <Icon name="menu_open" size={13} />
+                                    <span>Right-click: Plugins menu</span>
+                                  </span>
+                                )}
                                 {plugin.scopes.map((scope) => (
                                   <span
                                     key={`${plugin.id}-inst-${scope.label}`}
@@ -986,6 +1067,19 @@ export function PluginsScreen({
                             </div>
 
                             <div className="installed-plugin-card__actions">
+                              {onTogglePinPlugin && (
+                                <Button
+                                  variant={isPinned ? "tonal" : "outlined"}
+                                  size="sm"
+                                  icon="push_pin"
+                                  aria-pressed={isPinned}
+                                  disabled={isBusy || !plugin.enabled || plugin.quarantined}
+                                  onClick={() => onTogglePinPlugin(plugin.id)}
+                                >
+                                  {isPinned ? "Pinned to Toolbar" : "Pin to Toolbar"}
+                                </Button>
+                              )}
+
                               {plugin.toolbarActions.map((act) => (
                                 <Button
                                   key={`${plugin.id}-${act.funcName}`}
@@ -1033,8 +1127,25 @@ export function PluginsScreen({
                   id="plugins-panel-security"
                   role="tabpanel"
                   aria-labelledby="plugins-tab-security"
-                  className="plugins-panel plugins-security-grid"
+                  className="plugins-panel"
                 >
+                  <div className="plugins-security-banner" role="note" aria-label="Sandbox security guarantees">
+                    <div className="plugins-security-banner__icon">
+                      <Icon name="shield" size={20} />
+                    </div>
+                    <div className="plugins-security-banner__body">
+                      <div className="plugins-security-banner__title">
+                        Sandboxed Execution (64 MB cap and HTTPS quarantine)
+                      </div>
+                      <p className="plugins-security-banner__text">
+                        Every <code>.er</code> plugin runs in a pure-Rust interpreter (
+                        <code>#![forbid(unsafe_code)]</code>) with a 64 MB memory limit, isolated plugin
+                        storage, and automatic quarantine for unapproved network requests.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="plugins-security-grid">
                   <section className="security-card">
                     <div className="security-card__header">
                       <Icon name="policy" size={18} />
@@ -1196,52 +1307,13 @@ export function PluginsScreen({
                       )}
                     </form>
                   </section>
+                  </div>
                 </div>
               )}
             </>
           )}
         </div>
       </div>
-
-      <footer className="plugins-telemetry-bar" aria-label="Plugin sandbox telemetry">
-        <div className="plugins-telemetry-bar__left">
-          <span className="plugins-telemetry-bar__metric">
-            <Icon name="extension" size={14} />
-            <span>{plugins.length} installed</span>
-          </span>
-          <span className="plugins-telemetry-bar__sep" aria-hidden="true" />
-          <span
-            className={`plugins-telemetry-bar__metric${quarantinedCount > 0 ? " is-warning" : ""}`}
-          >
-            <Icon name={quarantinedCount > 0 ? "warning" : "verified_user"} size={14} />
-            <span>{quarantinedCount} quarantined</span>
-          </span>
-          <span className="plugins-telemetry-bar__sep" aria-hidden="true" />
-          <span className="plugins-telemetry-bar__metric">
-            <Icon name="memory" size={14} />
-            <span>Memory cap: 64 MB per plugin</span>
-          </span>
-        </div>
-
-        <div className="plugins-telemetry-bar__right">
-          {syncing || activeInstallCount > 0 ? (
-            <M3LoadingIndicator
-              size="compact"
-              contained={false}
-              label={
-                activeInstallCount > 0
-                  ? "Installing plugin package..."
-                  : "Syncing catalog index..."
-              }
-            />
-          ) : (
-            <span className="plugins-telemetry-bar__ready">
-              <Icon name="shield_lock" size={14} />
-              <span>AST Sandbox Ready</span>
-            </span>
-          )}
-        </div>
-      </footer>
 
       {!onOpenPluginWindow && (
         <PluginWindowModal

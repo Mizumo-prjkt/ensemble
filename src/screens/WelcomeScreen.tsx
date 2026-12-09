@@ -300,8 +300,8 @@ export function WelcomeScreen({
                 <span className="welcome-launcher__left">
                   <Icon name="extension" size={18} />
                   <span className="welcome-launcher__text">
-                    <span className="welcome-launcher__label">Installed Plugins</span>
-                    <span className="welcome-launcher__hint">Manage sandboxed .er extensions</span>
+                    <span className="welcome-launcher__label">Plugins & Samples</span>
+                    <span className="welcome-launcher__hint">Manage installed .er tools and bundled samples</span>
                   </span>
                 </span>
                 <Icon name="chevron_right" size={18} className="welcome-launcher__arrow" />
@@ -316,7 +316,7 @@ export function WelcomeScreen({
                   <Icon name="storefront" size={18} />
                   <span className="welcome-launcher__text">
                     <span className="welcome-launcher__label">Plugin Marketplace</span>
-                    <span className="welcome-launcher__hint">Browse verified .er tools</span>
+                    <span className="welcome-launcher__hint">Community registry (Coming soon)</span>
                   </span>
                 </span>
                 <Icon name="chevron_right" size={18} className="welcome-launcher__arrow" />

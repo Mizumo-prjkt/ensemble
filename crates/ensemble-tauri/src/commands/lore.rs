@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use ensemble_core::{LoreEntity, LoreGraph, LoreHistoryEvent, LoreManager};
+use ensemble_core::{LoreEntity, LoreGraph, LoreGraphNode, LoreHistoryEvent, LoreManager};
 use serde::Serialize;
 use tauri::State;
 use uuid::Uuid;
@@ -51,13 +51,16 @@ pub struct LoreGraphNodeDto {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub shape: String,
     pub color: String,
+    pub lore_id: String,
     pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreGraphConnectorDto {
+    pub id: String,
     pub from_id: String,
     pub to_id: String,
     pub label: String,
@@ -137,7 +140,9 @@ fn map_lore_workspace(lore: &LoreManager) -> LoreWorkspaceDto {
             y: n.y,
             width: n.width,
             height: n.height,
+            shape: n.shape.clone(),
             color: n.color.clone(),
+            lore_id: n.lore_id.clone(),
             notes: n.notes.clone(),
         })
         .collect();
@@ -146,6 +151,7 @@ fn map_lore_workspace(lore: &LoreManager) -> LoreWorkspaceDto {
         .connectors
         .iter()
         .map(|c| LoreGraphConnectorDto {
+            id: c.id.clone(),
             from_id: c.from_node_id.clone(),
             to_id: c.to_node_id.clone(),
             label: c.label.clone(),
@@ -281,6 +287,209 @@ pub fn update_lore_graph_dsl(
         .handler
         .with_project_mut(|proj| {
             proj.lore.default_graph = parsed_graph;
+            proj.mark_dirty_by("user");
+            map_lore_workspace(&proj.lore)
+        })
+        .ok_or(AppError::NoActiveProject)
+}
+
+fn sanitize_dsl_string(raw: &str) -> String {
+    raw.trim().replace('"', "'")
+}
+
+fn sanitize_node_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                c
+            } else if c.is_whitespace() {
+                '_'
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '_' || c == '-' || c == '.');
+    if trimmed.is_empty() {
+        format!("node_{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn upsert_lore_graph_node(
+    id: Option<String>,
+    label: String,
+    node_type: String,
+    x: f64,
+    y: f64,
+    color: Option<String>,
+    notes: Option<String>,
+    lore_id: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<LoreWorkspaceDto> {
+    let clean_label = sanitize_dsl_string(&label);
+    if clean_label.is_empty() {
+        return Err(AppError::Validation("Node label cannot be empty".to_string()));
+    }
+
+    let clean_type = node_type.trim().to_ascii_lowercase();
+    let final_type = if LoreGraph::is_valid_node_type(&clean_type) {
+        clean_type
+    } else {
+        "concept".to_string()
+    };
+
+    let clean_color = color
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty() && LoreGraph::is_valid_hex_or_named_color(c))
+        .unwrap_or_else(|| "#3b82f6".to_string());
+
+    let clean_notes = notes.map(|n| sanitize_dsl_string(&n)).unwrap_or_default();
+    let clean_lore_id = lore_id.map(|l| sanitize_dsl_string(&l)).unwrap_or_default();
+
+    let requested_id = id
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty());
+
+    state
+        .handler
+        .with_project_mut(|proj| {
+            let graph = &mut proj.lore.default_graph;
+            let node_id = match requested_id {
+                Some(existing_or_custom) => sanitize_node_id(&existing_or_custom),
+                None => {
+                    let base = sanitize_node_id(&clean_label.to_ascii_lowercase());
+                    let mut candidate = base.clone();
+                    let mut suffix = 2;
+                    while graph.find_node(&candidate).is_some() {
+                        candidate = format!("{}_{}", base, suffix);
+                        suffix += 1;
+                    }
+                    candidate
+                }
+            };
+
+            let existing = graph.find_node(&node_id).cloned();
+            let mut node = existing.unwrap_or_else(LoreGraphNode::default);
+            node.id = node_id;
+            node.label = clean_label;
+            node.node_type = final_type;
+            node.x = if x.is_finite() { (x * 10.0).round() / 10.0 } else { node.x };
+            node.y = if y.is_finite() { (y * 10.0).round() / 10.0 } else { node.y };
+            node.color = clean_color;
+            node.notes = clean_notes;
+            node.lore_id = clean_lore_id;
+
+            graph.add_or_update_node(node);
+            proj.mark_dirty_by("user");
+            map_lore_workspace(&proj.lore)
+        })
+        .ok_or(AppError::NoActiveProject)
+}
+
+#[tauri::command]
+pub fn move_lore_graph_node(
+    id: String,
+    x: f64,
+    y: f64,
+    state: State<'_, AppState>,
+) -> AppResult<LoreWorkspaceDto> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(AppError::Validation("Node coordinates must be finite numbers".to_string()));
+    }
+    let rx = (x * 10.0).round() / 10.0;
+    let ry = (y * 10.0).round() / 10.0;
+
+    state
+        .handler
+        .with_project_mut(|proj| {
+            if proj.lore.default_graph.find_node(&id).is_some() {
+                proj.lore.default_graph.update_node_position(&id, rx, ry);
+                proj.mark_dirty_by("user");
+            }
+            map_lore_workspace(&proj.lore)
+        })
+        .ok_or(AppError::NoActiveProject)
+}
+
+#[tauri::command]
+pub fn delete_lore_graph_node(id: String, state: State<'_, AppState>) -> AppResult<LoreWorkspaceDto> {
+    state
+        .handler
+        .with_project_mut(|proj| {
+            if proj.lore.default_graph.remove_node(&id) {
+                proj.mark_dirty_by("user");
+            }
+            map_lore_workspace(&proj.lore)
+        })
+        .ok_or(AppError::NoActiveProject)
+}
+
+#[tauri::command]
+pub fn connect_lore_graph_nodes(
+    from_id: String,
+    to_id: String,
+    arrow: String,
+    label: String,
+    state: State<'_, AppState>,
+) -> AppResult<LoreWorkspaceDto> {
+    if from_id == to_id {
+        return Err(AppError::Validation(
+            "Select two distinct nodes to create a connection".to_string(),
+        ));
+    }
+    let clean_arrow = if LoreGraph::is_valid_arrow_type(arrow.trim()) {
+        arrow.trim().to_string()
+    } else {
+        "->".to_string()
+    };
+    let clean_label = sanitize_dsl_string(&label);
+
+    let result = state
+        .handler
+        .with_project_mut(|proj| {
+            let graph = &mut proj.lore.default_graph;
+            if graph.find_node(&from_id).is_none() || graph.find_node(&to_id).is_none() {
+                return Err(AppError::Validation(
+                    "Both source and target nodes must exist in the Lore Graph".to_string(),
+                ));
+            }
+            graph.connect_nodes(&from_id, &to_id, &clean_arrow, &clean_label, "solid", "#94a3b8");
+            proj.mark_dirty_by("user");
+            Ok(map_lore_workspace(&proj.lore))
+        })
+        .ok_or(AppError::NoActiveProject)?;
+
+    result
+}
+
+#[tauri::command]
+pub fn delete_lore_graph_connector(
+    id: String,
+    state: State<'_, AppState>,
+) -> AppResult<LoreWorkspaceDto> {
+    state
+        .handler
+        .with_project_mut(|proj| {
+            if proj.lore.default_graph.remove_connector(&id) {
+                proj.mark_dirty_by("user");
+            }
+            map_lore_workspace(&proj.lore)
+        })
+        .ok_or(AppError::NoActiveProject)
+}
+
+#[tauri::command]
+pub fn auto_layout_lore_graph(state: State<'_, AppState>) -> AppResult<LoreWorkspaceDto> {
+    state
+        .handler
+        .with_project_mut(|proj| {
+            proj.lore.default_graph.auto_layout();
             proj.mark_dirty_by("user");
             map_lore_workspace(&proj.lore)
         })

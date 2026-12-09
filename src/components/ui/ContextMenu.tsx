@@ -19,6 +19,7 @@ export interface ContextMenuFormatAction {
 export interface ContextMenuSubmenuItem {
   id: string;
   label: string;
+  submeta?: string;
   icon?: string;
   checked?: boolean;
   disabled?: boolean;
@@ -265,7 +266,12 @@ export function ContextMenu({
                       >
                         <span className="m3-context-menu__item-left">
                           {sub.icon && <Icon name={sub.icon} size={15} className="m3-context-menu__icon" />}
-                          <span className="m3-context-menu__label">{sub.label}</span>
+                          <span className="m3-context-menu__label-stack">
+                            <span className="m3-context-menu__label">{sub.label}</span>
+                            {sub.submeta && (
+                              <span className="m3-context-menu__submeta">{sub.submeta}</span>
+                            )}
+                          </span>
                         </span>
                         {sub.checked && (
                           <Icon name="check" size={15} className="m3-context-menu__check" />

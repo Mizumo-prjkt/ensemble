@@ -130,6 +130,7 @@ export interface AppSettingsDto {
   proseFontSize: number;
   preserveTabState: boolean;
   contextMenuStyle: ContextMenuStyle;
+  pinnedPluginIds: string[];
 }
 
 export interface ThemeStateDto {
@@ -179,6 +180,7 @@ export interface PluginInfoDto {
   allowedDomains: string[];
   scopes: PluginPermissionScopeDto[];
   toolbarActions: { label: string; funcName: string }[];
+  contextMenuActions: { label: string; funcName: string }[];
 }
 
 export interface SamplePluginCatalogItemDto {
@@ -277,11 +279,14 @@ export interface LoreGraphNodeDto {
   y: number;
   width: number;
   height: number;
+  shape: string;
   color: string;
+  loreId: string;
   notes: string;
 }
 
 export interface LoreGraphConnectorDto {
+  id: string;
   fromId: string;
   toId: string;
   label: string;

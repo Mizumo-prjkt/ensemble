@@ -3,9 +3,12 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { api } from "../lib/tauri";
 import type {
@@ -22,8 +25,35 @@ export interface LoreScreenProps {
   hasProject: boolean;
   projectTitle?: string;
   onBack: () => void;
+  showHeaderBack?: boolean;
   onWorkspaceDirty?: () => void;
 }
+
+const NODE_TYPE_OPTIONS: SelectOption[] = [
+  { value: "character", label: "Character" },
+  { value: "location", label: "Location" },
+  { value: "event", label: "Event" },
+  { value: "item", label: "Item" },
+  { value: "faction", label: "Faction" },
+  { value: "concept", label: "Concept" },
+  { value: "plot_point", label: "Plot Point" },
+];
+
+const ARROW_TYPE_OPTIONS: SelectOption[] = [
+  { value: "->", label: "Directional (->)" },
+  { value: "<->", label: "Mutual (<->)" },
+  { value: "--", label: "Undirected (--)" },
+  { value: "-x", label: "Severed (-x)" },
+];
+
+const NODE_COLOR_SWATCHES: { hex: string; name: string }[] = [
+  { hex: "#990000", name: "Crimson" },
+  { hex: "#3b82f6", name: "Cobalt" },
+  { hex: "#f59e0b", name: "Amber" },
+  { hex: "#10b981", name: "Emerald" },
+  { hex: "#8b5cf6", name: "Violet" },
+  { hex: "#64748b", name: "Slate" },
+];
 
 type LoreTabId = "entities" | "timeline" | "conflicts" | "graph";
 
@@ -80,9 +110,12 @@ export function LoreScreen({
   hasProject,
   projectTitle,
   onBack,
+  showHeaderBack = true,
   onWorkspaceDirty,
 }: LoreScreenProps) {
   const baseId = useId();
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const inspectorLabelRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<LoreTabId>("entities");
 
   const [lore, setLore] = useState<LoreWorkspaceDto | null>(null);
@@ -109,8 +142,45 @@ export function LoreScreen({
   const [dslDraft, setDslDraft] = useState("");
   const [applyingDsl, setApplyingDsl] = useState(false);
   const [dslError, setDslError] = useState("");
+  const [showDslPane, setShowDslPane] = useState(true);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedConnectorId, setSelectedConnectorId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [connectMode, setConnectMode] = useState(false);
+  const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
+  const [dragOffsets, setDragOffsets] = useState<Record<string, { x: number; y: number }>>({});
+  const dragSessionRef = useRef<
+    | {
+        kind: "node";
+        nodeId: string;
+        startSvgX: number;
+        startSvgY: number;
+        origX: number;
+        origY: number;
+        moved: boolean;
+      }
+    | {
+        kind: "pan";
+        startClientX: number;
+        startClientY: number;
+        origPanX: number;
+        origPanY: number;
+      }
+    | null
+  >(null);
+
+  // Selected node inline inspector state
+  const [nodeLabel, setNodeLabel] = useState("");
+  const [nodeType, setNodeType] = useState("concept");
+  const [nodeColor, setNodeColor] = useState("#3b82f6");
+  const [nodeLoreId, setNodeLoreId] = useState("");
+  const [nodeNotes, setNodeNotes] = useState("");
+  const [savingNode, setSavingNode] = useState(false);
+  const [connectTargetId, setConnectTargetId] = useState("");
+  const [connectArrow, setConnectArrow] = useState("->");
+  const [connectLabel, setConnectLabel] = useState("related");
+  const [graphBusy, setGraphBusy] = useState(false);
 
   const loadLore = useCallback(async () => {
     if (!hasProject) {
@@ -241,24 +311,32 @@ export function LoreScreen({
     }
   };
 
+  const applyLoreGraphUpdate = useCallback(
+    (updated: LoreWorkspaceDto, preferredNodeId?: string | null) => {
+      setLore(updated);
+      setDslDraft(updated.graph.rawDsl);
+      setDslError("");
+      if (preferredNodeId !== undefined) {
+        setSelectedNodeId(preferredNodeId);
+      } else if (updated.graph.nodes.length > 0) {
+        setSelectedNodeId((prev) =>
+          prev && updated.graph.nodes.some((n) => n.id === prev) ? prev : updated.graph.nodes[0].id,
+        );
+      } else {
+        setSelectedNodeId(null);
+      }
+      onWorkspaceDirty?.();
+    },
+    [onWorkspaceDirty],
+  );
+
   const handleApplyDsl = async () => {
     if (applyingDsl) return;
     setApplyingDsl(true);
     setDslError("");
     try {
       const updated = await api.updateLoreGraphDsl(dslDraft);
-      setLore(updated);
-      setDslDraft(updated.graph.rawDsl);
-      if (updated.graph.nodes.length > 0) {
-        setSelectedNodeId((prev) =>
-          prev && updated.graph.nodes.some((n) => n.id === prev)
-            ? prev
-            : updated.graph.nodes[0].id,
-        );
-      } else {
-        setSelectedNodeId(null);
-      }
-      onWorkspaceDirty?.();
+      applyLoreGraphUpdate(updated);
     } catch (err) {
       setDslError(
         err instanceof Error ? err.message : String(err || "Could not parse .grph DSL."),
@@ -268,16 +346,44 @@ export function LoreScreen({
     }
   };
 
+  const clientPointToSvg = useCallback((clientX: number, clientY: number) => {
+    const svg = svgRef.current;
+    if (!svg) return { x: 0, y: 0 };
+    const ctm = svg.getScreenCTM();
+    if (ctm) {
+      const pt = svg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = clientY;
+      const transformed = pt.matrixTransform(ctm.inverse());
+      return { x: transformed.x, y: transformed.y };
+    }
+    const rect = svg.getBoundingClientRect();
+    const vb = svg.viewBox.baseVal;
+    const scaleX = vb.width / Math.max(rect.width, 1);
+    const scaleY = vb.height / Math.max(rect.height, 1);
+    return {
+      x: vb.x + (clientX - rect.left) * scaleX,
+      y: vb.y + (clientY - rect.top) * scaleY,
+    };
+  }, []);
+
+  const displayedNodes = useMemo(() => {
+    return (lore?.graph.nodes ?? []).map((n) => {
+      const dragPos = dragOffsets[n.id];
+      return dragPos ? { ...n, x: dragPos.x, y: dragPos.y } : n;
+    });
+  }, [lore?.graph.nodes, dragOffsets]);
+
   const graphNodesById = useMemo(() => {
     const map = new Map<string, LoreGraphNodeDto>();
-    lore?.graph.nodes.forEach((n) => map.set(n.id, n));
+    displayedNodes.forEach((n) => map.set(n.id, n));
     return map;
-  }, [lore?.graph.nodes]);
+  }, [displayedNodes]);
 
-  const svgViewBox = useMemo(() => {
+  const baseBounds = useMemo(() => {
     const nodes = lore?.graph.nodes ?? [];
     if (nodes.length === 0) {
-      return { minX: 0, minY: 0, width: 720, height: 420 };
+      return { minX: 0, minY: 0, baseW: 720, baseH: 420 };
     }
     let minX = Infinity;
     let minY = Infinity;
@@ -290,30 +396,370 @@ export function LoreScreen({
       maxY = Math.max(maxY, n.y + n.height);
     });
     const pad = 64;
-    const baseW = Math.max(640, maxX - minX + pad * 2);
-    const baseH = Math.max(380, maxY - minY + pad * 2);
-    const scaledW = baseW / zoom;
-    const scaledH = baseH / zoom;
-    const cx = minX - pad + baseW / 2;
-    const cy = minY - pad + baseH / 2;
+    return {
+      minX: minX - pad,
+      minY: minY - pad,
+      baseW: Math.max(640, maxX - (minX - pad) + pad),
+      baseH: Math.max(380, maxY - (minY - pad) + pad),
+    };
+  }, [lore?.graph.nodes]);
+
+  const svgViewBox = useMemo(() => {
+    const scaledW = baseBounds.baseW / zoom;
+    const scaledH = baseBounds.baseH / zoom;
+    const cx = baseBounds.minX + baseBounds.baseW / 2 + panOffset.x;
+    const cy = baseBounds.minY + baseBounds.baseH / 2 + panOffset.y;
     return {
       minX: cx - scaledW / 2,
       minY: cy - scaledH / 2,
       width: scaledW,
       height: scaledH,
     };
-  }, [lore?.graph.nodes, zoom]);
+  }, [baseBounds, zoom, panOffset]);
 
   const selectedNode = selectedNodeId ? graphNodesById.get(selectedNodeId) ?? null : null;
+  const selectedConnector = useMemo(
+    () => lore?.graph.connectors.find((c) => c.id === selectedConnectorId) ?? null,
+    [lore?.graph.connectors, selectedConnectorId],
+  );
+
+  useEffect(() => {
+    if (!selectedNode) return;
+    setNodeLabel(selectedNode.label);
+    setNodeType(selectedNode.nodeType || "concept");
+    setNodeColor(/^#[0-9a-fA-F]{3,8}$/.test(selectedNode.color) ? selectedNode.color : "#3b82f6");
+    setNodeLoreId(selectedNode.loreId || "");
+    setNodeNotes(selectedNode.notes || "");
+    const firstOther = displayedNodes.find((n) => n.id !== selectedNode.id);
+    setConnectTargetId((prev) =>
+      prev && prev !== selectedNode.id && displayedNodes.some((n) => n.id === prev)
+        ? prev
+        : firstOther?.id ?? "",
+    );
+  }, [selectedNode?.id, selectedNode?.label, selectedNode?.nodeType, selectedNode?.color, selectedNode?.loreId, selectedNode?.notes, displayedNodes]);
+
+  const handleAddGraphNodeAt = async (x?: number, y?: number) => {
+    if (graphBusy) return;
+    const existingCount = lore?.graph.nodes.length ?? 0;
+    const spawnX =
+      typeof x === "number"
+        ? x
+        : existingCount === 0
+          ? 80
+          : 100 + (existingCount % 3) * 220;
+    const spawnY =
+      typeof y === "number"
+        ? y
+        : existingCount === 0
+          ? 90
+          : 100 + Math.floor(existingCount / 3) * 120;
+
+    setGraphBusy(true);
+    setActionError("");
+    try {
+      const updated = await api.upsertLoreGraphNode({
+        label: `Story Node ${existingCount + 1}`,
+        nodeType: "concept",
+        x: Math.round(spawnX),
+        y: Math.round(spawnY),
+        color: "#3b82f6",
+        notes: "",
+      });
+      const added = updated.graph.nodes[updated.graph.nodes.length - 1];
+      setSelectedConnectorId(null);
+      applyLoreGraphUpdate(updated, added?.id ?? null);
+      requestAnimationFrame(() => inspectorLabelRef.current?.focus());
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  const handleSaveSelectedNode = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (!selectedNode || savingNode) return;
+    if (!nodeLabel.trim()) {
+      setActionError("Node label cannot be empty.");
+      return;
+    }
+    setSavingNode(true);
+    setActionError("");
+    try {
+      const updated = await api.upsertLoreGraphNode({
+        id: selectedNode.id,
+        label: nodeLabel.trim(),
+        nodeType,
+        x: selectedNode.x,
+        y: selectedNode.y,
+        color: nodeColor,
+        notes: nodeNotes,
+        loreId: nodeLoreId,
+      });
+      applyLoreGraphUpdate(updated, selectedNode.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingNode(false);
+    }
+  };
+
+  const handleDeleteNode = async (id: string) => {
+    if (graphBusy) return;
+    setGraphBusy(true);
+    setActionError("");
+    try {
+      const updated = await api.deleteLoreGraphNode(id);
+      if (connectSourceId === id) setConnectSourceId(null);
+      applyLoreGraphUpdate(updated, updated.graph.nodes[0]?.id ?? null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  const handleConnectNodes = async (
+    fromId: string,
+    toId: string,
+    arrow = "->",
+    label = "related",
+  ) => {
+    if (graphBusy || !fromId || !toId || fromId === toId) return;
+    setGraphBusy(true);
+    setActionError("");
+    try {
+      const updated = await api.connectLoreGraphNodes(fromId, toId, arrow, label.trim() || "related");
+      const newEdge = updated.graph.connectors[updated.graph.connectors.length - 1];
+      applyLoreGraphUpdate(updated, fromId);
+      if (newEdge) {
+        setSelectedConnectorId(newEdge.id);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  const handleDeleteConnector = async (connectorId: string) => {
+    if (graphBusy) return;
+    setGraphBusy(true);
+    setActionError("");
+    try {
+      const updated = await api.deleteLoreGraphConnector(connectorId);
+      setSelectedConnectorId(null);
+      applyLoreGraphUpdate(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  const handleAutoLayout = async () => {
+    if (graphBusy) return;
+    setGraphBusy(true);
+    setActionError("");
+    try {
+      const updated = await api.autoLayoutLoreGraph();
+      setPanOffset({ x: 0, y: 0 });
+      setZoom(1);
+      applyLoreGraphUpdate(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  const handleNodePointerDown = (
+    event: ReactPointerEvent<SVGGElement>,
+    node: LoreGraphNodeDto,
+  ) => {
+    if (event.button !== 0 || connectMode) return;
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const svgPt = clientPointToSvg(event.clientX, event.clientY);
+    dragSessionRef.current = {
+      kind: "node",
+      nodeId: node.id,
+      startSvgX: svgPt.x,
+      startSvgY: svgPt.y,
+      origX: node.x,
+      origY: node.y,
+      moved: false,
+    };
+  };
+
+  const handleSvgPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (event.button !== 0) return;
+    if (event.target !== event.currentTarget) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragSessionRef.current = {
+      kind: "pan",
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      origPanX: panOffset.x,
+      origPanY: panOffset.y,
+    };
+  };
+
+  const handleSvgPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+    const sess = dragSessionRef.current;
+    if (!sess) return;
+    if (sess.kind === "node") {
+      const pt = clientPointToSvg(event.clientX, event.clientY);
+      const dx = pt.x - sess.startSvgX;
+      const dy = pt.y - sess.startSvgY;
+      if (Math.hypot(dx, dy) > 2) {
+        sess.moved = true;
+      }
+      if (sess.moved) {
+        const nextX = Math.round((sess.origX + dx) * 10) / 10;
+        const nextY = Math.round((sess.origY + dy) * 10) / 10;
+        setDragOffsets((prev) => ({ ...prev, [sess.nodeId]: { x: nextX, y: nextY } }));
+      }
+    } else if (sess.kind === "pan") {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      const scale = Math.max(
+        svgViewBox.width / Math.max(rect.width, 1),
+        svgViewBox.height / Math.max(rect.height, 1),
+      );
+      const dx = (event.clientX - sess.startClientX) * scale;
+      const dy = (event.clientY - sess.startClientY) * scale;
+      setPanOffset({
+        x: Math.round((sess.origPanX - dx) * 10) / 10,
+        y: Math.round((sess.origPanY - dy) * 10) / 10,
+      });
+    }
+  };
+
+  const handleSvgPointerUp = async (event: ReactPointerEvent<SVGSVGElement>) => {
+    const sess = dragSessionRef.current;
+    dragSessionRef.current = null;
+    if (!sess) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (sess.kind === "node" && sess.moved) {
+      const finalPos = dragOffsets[sess.nodeId];
+      if (finalPos) {
+        try {
+          const updated = await api.moveLoreGraphNode(sess.nodeId, finalPos.x, finalPos.y);
+          applyLoreGraphUpdate(updated, sess.nodeId);
+        } catch (err) {
+          setActionError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setDragOffsets((prev) => {
+            const next = { ...prev };
+            delete next[sess.nodeId];
+            return next;
+          });
+        }
+      }
+    }
+  };
+
+  const handleNodeClick = (event: ReactMouseEvent<SVGGElement>, node: LoreGraphNodeDto) => {
+    event.stopPropagation();
+    if (connectMode) {
+      if (!connectSourceId) {
+        setConnectSourceId(node.id);
+        setSelectedNodeId(node.id);
+        setSelectedConnectorId(null);
+      } else if (connectSourceId === node.id) {
+        setConnectSourceId(null);
+      } else {
+        const src = connectSourceId;
+        setConnectMode(false);
+        setConnectSourceId(null);
+        void handleConnectNodes(src, node.id, "->", "related");
+      }
+      return;
+    }
+    setSelectedNodeId(node.id);
+    setSelectedConnectorId(null);
+  };
+
+  const handleNodeKeyDown = (event: ReactKeyboardEvent<SVGGElement>, node: LoreGraphNodeDto) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (connectMode) {
+        if (!connectSourceId) {
+          setConnectSourceId(node.id);
+          setSelectedNodeId(node.id);
+        } else if (connectSourceId !== node.id) {
+          const src = connectSourceId;
+          setConnectMode(false);
+          setConnectSourceId(null);
+          void handleConnectNodes(src, node.id, "->", "related");
+        }
+        return;
+      }
+      setSelectedNodeId(node.id);
+      setSelectedConnectorId(null);
+      if (event.key === "Enter") {
+        requestAnimationFrame(() => inspectorLabelRef.current?.focus());
+      }
+      return;
+    }
+
+    if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      void handleDeleteNode(node.id);
+      return;
+    }
+
+    const step = event.shiftKey ? 4 : 16;
+    let dx = 0;
+    let dy = 0;
+    if (event.key === "ArrowLeft") dx = -step;
+    else if (event.key === "ArrowRight") dx = step;
+    else if (event.key === "ArrowUp") dy = -step;
+    else if (event.key === "ArrowDown") dy = step;
+    if (dx !== 0 || dy !== 0) {
+      event.preventDefault();
+      void api
+        .moveLoreGraphNode(node.id, node.x + dx, node.y + dy)
+        .then((updated) => applyLoreGraphUpdate(updated, node.id))
+        .catch((err) => setActionError(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const entityLinkOptions: SelectOption[] = useMemo(
+    () => [
+      { value: "", label: "None (unlinked)" },
+      ...(lore?.entities ?? []).map((e) => ({
+        value: e.id,
+        label: `${e.name} (${e.category})`,
+      })),
+    ],
+    [lore?.entities],
+  );
+
+  const connectTargetOptions: SelectOption[] = useMemo(
+    () =>
+      displayedNodes
+        .filter((n) => n.id !== selectedNodeId)
+        .map((n) => ({ value: n.id, label: `${n.label} (#${n.id})` })),
+    [displayedNodes, selectedNodeId],
+  );
 
   return (
     <section className="lore-screen" aria-label="Lore and Notes workspace">
       <header className="lore-screen__header">
         <div className="lore-screen__header-left">
-          <Button variant="text" size="sm" icon="arrow_back" onClick={onBack}>
-            Back to Editor
-          </Button>
-          <span className="lore-screen__divider" aria-hidden="true" />
+          {showHeaderBack && (
+            <>
+              <Button variant="text" size="sm" icon="arrow_back" onClick={onBack}>
+                Back to Editor
+              </Button>
+              <span className="lore-screen__divider" aria-hidden="true" />
+            </>
+          )}
           <div className="lore-screen__title-group">
             <Icon name="account_tree" size={20} className="lore-screen__icon" />
             <div>
@@ -720,7 +1166,7 @@ export function LoreScreen({
                 id={`${baseId}-panel-graph`}
                 role="tabpanel"
                 aria-labelledby={`${baseId}-tab-graph`}
-                className="lore-graph-split"
+                className={`lore-graph-split${showDslPane ? "" : " is-canvas-only"}`}
               >
                 <div className="lore-graph-canvas-pane">
                   <div className="lore-graph-toolbar">
@@ -736,6 +1182,41 @@ export function LoreScreen({
                       </span>
                     </div>
                     <div className="lore-graph-toolbar__controls">
+                      <Button
+                        variant="tonal"
+                        size="sm"
+                        icon="add"
+                        disabled={graphBusy}
+                        onClick={() => void handleAddGraphNodeAt()}
+                      >
+                        Add Node
+                      </Button>
+                      <Button
+                        variant={connectMode ? "primary" : "outlined"}
+                        size="sm"
+                        icon="conversion_path"
+                        aria-pressed={connectMode}
+                        disabled={graphBusy || displayedNodes.length < 2}
+                        onClick={() => {
+                          setConnectMode((prev) => !prev);
+                          setConnectSourceId(selectedNodeId);
+                        }}
+                      >
+                        {connectMode
+                          ? connectSourceId
+                            ? "Pick Target Node"
+                            : "Pick Source Node"
+                          : "Connect"}
+                      </Button>
+                      <Button
+                        variant="outlined"
+                        size="sm"
+                        icon="auto_awesome_mosaic"
+                        disabled={graphBusy || displayedNodes.length === 0}
+                        onClick={() => void handleAutoLayout()}
+                      >
+                        Auto Layout
+                      </Button>
                       <Button
                         variant="icon"
                         size="sm"
@@ -754,26 +1235,80 @@ export function LoreScreen({
                       <Button
                         variant="outlined"
                         size="sm"
-                        onClick={() => setZoom(1)}
+                        onClick={() => {
+                          setZoom(1);
+                          setPanOffset({ x: 0, y: 0 });
+                        }}
                       >
                         Reset View
+                      </Button>
+                      <Button
+                        variant="outlined"
+                        size="sm"
+                        icon="code"
+                        aria-pressed={showDslPane}
+                        onClick={() => setShowDslPane((v) => !v)}
+                      >
+                        {showDslPane ? "Hide DSL" : "Show DSL"}
                       </Button>
                     </div>
                   </div>
 
-                  {lore.graph.nodes.length === 0 ? (
+                  {connectMode && (
+                    <div className="lore-connect-banner" role="status">
+                      <Icon name="conversion_path" size={16} />
+                      <span>
+                        {connectSourceId
+                          ? `Source "${graphNodesById.get(connectSourceId)?.label ?? connectSourceId}" selected. Click a target node to connect.`
+                          : "Connect mode active. Click a source node, then a target node."}
+                      </span>
+                      <Button
+                        variant="text"
+                        size="sm"
+                        onClick={() => {
+                          setConnectMode(false);
+                          setConnectSourceId(null);
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+
+                  {displayedNodes.length === 0 ? (
                     <EmptyStateCard
                       icon="account_tree"
                       title="Lore Graph is empty"
-                      description="Define nodes and edges in the .grph DSL editor on the right, then click Apply Graph DSL."
+                      description="Add nodes directly on the canvas or define your topology in the .grph DSL editor."
+                      actionLabel="Add First Node"
+                      actionIcon="add"
+                      onAction={() => void handleAddGraphNodeAt(80, 90)}
                     />
                   ) : (
-                    <div className="lore-svg-stage">
+                    <div
+                      className={`lore-svg-stage${connectMode ? " is-connect-mode" : ""}`}
+                      onWheel={(e) => {
+                        if (e.ctrlKey || Math.abs(e.deltaY) > 0) {
+                          e.preventDefault();
+                          const step = e.deltaY < 0 ? 0.1 : -0.1;
+                          setZoom((z) => Math.min(2, Math.max(0.5, Number((z + step).toFixed(2)))));
+                        }
+                      }}
+                    >
                       <svg
+                        ref={svgRef}
                         className="lore-svg"
                         viewBox={`${svgViewBox.minX} ${svgViewBox.minY} ${svgViewBox.width} ${svgViewBox.height}`}
-                        role="img"
-                        aria-label={`Interactive Lore Graph: ${lore.graph.title}`}
+                        role="region"
+                        aria-label={`Interactive Lore Graph: ${lore.graph.title}. Drag nodes to reposition, double-click canvas to add a node, or use arrow keys on a focused node.`}
+                        onPointerDown={handleSvgPointerDown}
+                        onPointerMove={handleSvgPointerMove}
+                        onPointerUp={(e) => void handleSvgPointerUp(e)}
+                        onDoubleClick={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          const pt = clientPointToSvg(e.clientX, e.clientY);
+                          void handleAddGraphNodeAt(pt.x - 85, pt.y - 36);
+                        }}
                       >
                         <defs>
                           <marker
@@ -787,6 +1322,17 @@ export function LoreScreen({
                           >
                             <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--color-border-outline)" />
                           </marker>
+                          <marker
+                            id={`${baseId}-arrow-active`}
+                            viewBox="0 0 10 10"
+                            refX="9"
+                            refY="5"
+                            markerWidth="7"
+                            markerHeight="7"
+                            orient="auto-start-reverse"
+                          >
+                            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--color-accent-text)" />
+                          </marker>
                         </defs>
 
                         {lore.graph.connectors.map((conn: LoreGraphConnectorDto, idx) => {
@@ -797,9 +1343,43 @@ export function LoreScreen({
                           const hasEndArrow = conn.style.includes("->");
                           const hasStartArrow = conn.style.startsWith("<");
                           const isBroken = conn.style === "-x";
+                          const isEdgeSelected = selectedConnectorId === conn.id;
+                          const markerRef = isEdgeSelected
+                            ? `url(#${baseId}-arrow-active)`
+                            : `url(#${baseId}-arrow)`;
 
                           return (
-                            <g key={`${conn.fromId}-${conn.toId}-${idx}`} className="lore-svg-edge">
+                            <g
+                              key={conn.id || `${conn.fromId}-${conn.toId}-${idx}`}
+                              className={`lore-svg-edge${isEdgeSelected ? " is-selected" : ""}`}
+                              role="button"
+                              tabIndex={0}
+                              aria-label={`Connection: ${fromNode.label} to ${toNode.label} (${conn.label || conn.style})`}
+                              aria-pressed={isEdgeSelected}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedConnectorId(conn.id);
+                                setSelectedNodeId(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  setSelectedConnectorId(conn.id);
+                                  setSelectedNodeId(null);
+                                } else if (e.key === "Delete" || e.key === "Backspace") {
+                                  e.preventDefault();
+                                  void handleDeleteConnector(conn.id);
+                                }
+                              }}
+                            >
+                              <line
+                                x1={pts.x1}
+                                y1={pts.y1}
+                                x2={pts.x2}
+                                y2={pts.y2}
+                                stroke="transparent"
+                                strokeWidth={14}
+                              />
                               <line
                                 x1={pts.x1}
                                 y1={pts.y1}
@@ -808,12 +1388,14 @@ export function LoreScreen({
                                 stroke={
                                   isBroken
                                     ? "var(--color-status-danger)"
-                                    : "var(--color-border-outline)"
+                                    : isEdgeSelected
+                                      ? "var(--color-accent-text)"
+                                      : "var(--color-border-outline)"
                                 }
-                                strokeWidth={2}
+                                strokeWidth={isEdgeSelected ? 2.75 : 2}
                                 strokeDasharray={isBroken ? "5 4" : undefined}
-                                markerEnd={hasEndArrow ? `url(#${baseId}-arrow)` : undefined}
-                                markerStart={hasStartArrow ? `url(#${baseId}-arrow)` : undefined}
+                                markerEnd={hasEndArrow ? markerRef : undefined}
+                                markerStart={hasStartArrow ? markerRef : undefined}
                               />
                               {conn.label && (
                                 <g transform={`translate(${pts.mx}, ${pts.my})`}>
@@ -823,8 +1405,16 @@ export function LoreScreen({
                                     width={Math.max(56, conn.label.length * 7.2 + 16)}
                                     height={20}
                                     rx={6}
-                                    fill="var(--color-surface-elevated)"
-                                    stroke="var(--color-border-subtle)"
+                                    fill={
+                                      isEdgeSelected
+                                        ? "var(--color-accent-tonal-bg)"
+                                        : "var(--color-surface-elevated)"
+                                    }
+                                    stroke={
+                                      isEdgeSelected
+                                        ? "var(--color-focus-ring)"
+                                        : "var(--color-border-subtle)"
+                                    }
                                   />
                                   <text
                                     x={0}
@@ -840,8 +1430,9 @@ export function LoreScreen({
                           );
                         })}
 
-                        {lore.graph.nodes.map((node) => {
+                        {displayedNodes.map((node) => {
                           const isSelected = node.id === selectedNodeId;
+                          const isConnectSrc = connectMode && connectSourceId === node.id;
                           const accent = /^#[0-9a-fA-F]{3,8}$/.test(node.color)
                             ? node.color
                             : "var(--color-accent-primary)";
@@ -849,18 +1440,20 @@ export function LoreScreen({
                             <g
                               key={node.id}
                               transform={`translate(${node.x}, ${node.y})`}
-                              className={`lore-svg-node${isSelected ? " is-selected" : ""}`}
+                              className={`lore-svg-node${isSelected ? " is-selected" : ""}${isConnectSrc ? " is-connect-source" : ""}`}
                               role="button"
                               tabIndex={0}
-                              aria-label={`${node.label} (${node.nodeType})`}
+                              aria-label={`${node.label} (${node.nodeType}). Drag to move or press Enter to edit.`}
                               aria-pressed={isSelected}
-                              onClick={() => setSelectedNodeId(node.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  setSelectedNodeId(node.id);
-                                }
+                              onPointerDown={(e) => handleNodePointerDown(e, node)}
+                              onClick={(e) => handleNodeClick(e, node)}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(node.id);
+                                setSelectedConnectorId(null);
+                                requestAnimationFrame(() => inspectorLabelRef.current?.focus());
                               }}
+                              onKeyDown={(e) => handleNodeKeyDown(e, node)}
                             >
                               <rect
                                 x={0}
@@ -870,11 +1463,11 @@ export function LoreScreen({
                                 rx={10}
                                 fill="var(--color-surface-elevated)"
                                 stroke={
-                                  isSelected
+                                  isConnectSrc || isSelected
                                     ? "var(--color-focus-ring)"
                                     : "var(--color-border-outline)"
                                 }
-                                strokeWidth={isSelected ? 2.5 : 1.25}
+                                strokeWidth={isConnectSrc || isSelected ? 2.5 : 1.25}
                               />
                               <rect
                                 x={0}
@@ -888,8 +1481,8 @@ export function LoreScreen({
                                 {node.nodeType.toUpperCase()}
                               </text>
                               <text x={16} y={46} className="lore-svg-node__label">
-                                {node.label.length > 22
-                                  ? `${node.label.slice(0, 21)}...`
+                                {node.label.length > 20
+                                  ? `${node.label.slice(0, 19)}...`
                                   : node.label}
                               </text>
                               <text x={16} y={64} className="lore-svg-node__id">
@@ -903,71 +1496,238 @@ export function LoreScreen({
                   )}
 
                   {selectedNode && (
-                    <div className="lore-node-inspector" aria-live="polite">
+                    <form
+                      className="lore-node-inspector"
+                      onSubmit={(e) => void handleSaveSelectedNode(e)}
+                    >
                       <div className="lore-node-inspector__top">
-                        <strong>{selectedNode.label}</strong>
-                        <span className="status-pill">{selectedNode.nodeType}</span>
+                        <span className="lore-node-inspector__heading">
+                          Editing <code>#{selectedNode.id}</code>
+                        </span>
                         <span className="lore-node-inspector__coords">
                           pos({Math.round(selectedNode.x)}, {Math.round(selectedNode.y)})
                         </span>
+                        <div className="lore-node-inspector__top-actions">
+                          <Button
+                            type="submit"
+                            variant="tonal"
+                            size="sm"
+                            icon="save"
+                            disabled={savingNode || graphBusy}
+                          >
+                            {savingNode ? "Saving..." : "Save Node"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outlined"
+                            size="sm"
+                            icon="delete"
+                            disabled={graphBusy}
+                            onClick={() => void handleDeleteNode(selectedNode.id)}
+                          >
+                            Delete
+                          </Button>
+                        </div>
                       </div>
-                      <p className="lore-node-inspector__notes">
-                        {selectedNode.notes || "No notes recorded for this node."}
-                      </p>
+
+                      <div className="lore-node-inspector__grid">
+                        <div className="form-field">
+                          <label htmlFor={`${baseId}-insp-label`} className="form-field__label">
+                            Label
+                          </label>
+                          <input
+                            ref={inspectorLabelRef}
+                            id={`${baseId}-insp-label`}
+                            type="text"
+                            className="form-input"
+                            value={nodeLabel}
+                            onChange={(e) => setNodeLabel(e.target.value)}
+                          />
+                        </div>
+
+                        <SelectField
+                          id={`${baseId}-insp-type`}
+                          label="Node Type"
+                          value={nodeType}
+                          options={NODE_TYPE_OPTIONS}
+                          onChange={setNodeType}
+                        />
+
+                        <SelectField
+                          id={`${baseId}-insp-entity`}
+                          label="Linked Entity"
+                          value={nodeLoreId}
+                          options={entityLinkOptions}
+                          onChange={setNodeLoreId}
+                        />
+
+                        <div className="form-field">
+                          <span className="form-field__label">Accent Stripe</span>
+                          <div className="lore-swatch-row" role="group" aria-label="Node accent color">
+                            {NODE_COLOR_SWATCHES.map((sw) => {
+                              const active = nodeColor.toLowerCase() === sw.hex;
+                              return (
+                                <button
+                                  key={sw.hex}
+                                  type="button"
+                                  className={`lore-swatch-btn${active ? " is-active" : ""}`}
+                                  style={{ backgroundColor: sw.hex }}
+                                  aria-label={`${sw.name} (${sw.hex})`}
+                                  aria-pressed={active}
+                                  title={sw.name}
+                                  onClick={() => setNodeColor(sw.hex)}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="lore-node-inspector__row2">
+                        <div className="form-field lore-node-inspector__notes-field">
+                          <label htmlFor={`${baseId}-insp-notes`} className="form-field__label">
+                            Notes
+                          </label>
+                          <input
+                            id={`${baseId}-insp-notes`}
+                            type="text"
+                            className="form-input"
+                            value={nodeNotes}
+                            placeholder="Optional scene stakes, foreshadowing, or character notes"
+                            onChange={(e) => setNodeNotes(e.target.value)}
+                          />
+                        </div>
+
+                        {connectTargetOptions.length > 0 && (
+                          <div className="lore-connect-inline">
+                            <SelectField
+                              id={`${baseId}-insp-target`}
+                              label="Connect To"
+                              value={connectTargetId}
+                              options={connectTargetOptions}
+                              onChange={setConnectTargetId}
+                            />
+                            <SelectField
+                              id={`${baseId}-insp-arrow`}
+                              label="Arrow"
+                              value={connectArrow}
+                              options={ARROW_TYPE_OPTIONS}
+                              onChange={setConnectArrow}
+                            />
+                            <div className="form-field">
+                              <label htmlFor={`${baseId}-insp-rel`} className="form-field__label">
+                                Relation
+                              </label>
+                              <input
+                                id={`${baseId}-insp-rel`}
+                                type="text"
+                                className="form-input"
+                                value={connectLabel}
+                                placeholder="triggers"
+                                onChange={(e) => setConnectLabel(e.target.value)}
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outlined"
+                              size="sm"
+                              icon="add_link"
+                              disabled={!connectTargetId || graphBusy}
+                              onClick={() =>
+                                void handleConnectNodes(
+                                  selectedNode.id,
+                                  connectTargetId,
+                                  connectArrow,
+                                  connectLabel,
+                                )
+                              }
+                            >
+                              Link
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  {selectedConnector && !selectedNode && (
+                    <div className="lore-node-inspector" role="region" aria-label="Selected connection">
+                      <div className="lore-node-inspector__top">
+                        <span className="lore-node-inspector__heading">
+                          Edge: <code>{selectedConnector.fromId}</code>{" "}
+                          <strong>{selectedConnector.style}</strong>{" "}
+                          <code>{selectedConnector.toId}</code>
+                          {selectedConnector.label ? ` ("${selectedConnector.label}")` : ""}
+                        </span>
+                        <div className="lore-node-inspector__top-actions">
+                          <Button
+                            type="button"
+                            variant="outlined"
+                            size="sm"
+                            icon="link_off"
+                            disabled={graphBusy}
+                            onClick={() => void handleDeleteConnector(selectedConnector.id)}
+                          >
+                            Remove Connection
+                          </Button>
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>
 
-                <aside className="lore-dsl-pane" aria-label="Lore Graph DSL editor">
-                  <div className="lore-dsl-pane__header">
-                    <label htmlFor={`${baseId}-grph-dsl`} className="form-field__label">
-                      Lore Graph DSL (.grph)
-                    </label>
-                    <div className="lore-dsl-pane__actions">
-                      <Button
-                        variant="outlined"
-                        size="sm"
-                        onClick={() => {
-                          setDslDraft(lore.graph.rawDsl);
-                          setDslError("");
-                        }}
-                        disabled={applyingDsl}
-                      >
-                        Revert
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        icon="play_arrow"
-                        onClick={() => void handleApplyDsl()}
-                        disabled={applyingDsl}
-                      >
-                        {applyingDsl ? "Applying..." : "Apply Graph DSL"}
-                      </Button>
+                {showDslPane && (
+                  <aside className="lore-dsl-pane" aria-label="Lore Graph DSL editor">
+                    <div className="lore-dsl-pane__header">
+                      <label htmlFor={`${baseId}-grph-dsl`} className="form-field__label">
+                        Lore Graph DSL (.grph)
+                      </label>
+                      <div className="lore-dsl-pane__actions">
+                        <Button
+                          variant="outlined"
+                          size="sm"
+                          onClick={() => {
+                            setDslDraft(lore.graph.rawDsl);
+                            setDslError("");
+                          }}
+                          disabled={applyingDsl}
+                        >
+                          Revert
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          icon="play_arrow"
+                          onClick={() => void handleApplyDsl()}
+                          disabled={applyingDsl}
+                        >
+                          {applyingDsl ? "Applying..." : "Apply Graph DSL"}
+                        </Button>
+                      </div>
                     </div>
-                  </div>
 
-                  {dslError && (
-                    <div className="modal-alert is-error" role="alert">
-                      <Icon name="error" size={18} />
-                      <span>{dslError}</span>
-                    </div>
-                  )}
+                    {dslError && (
+                      <div className="modal-alert is-error" role="alert">
+                        <Icon name="error" size={18} />
+                        <span>{dslError}</span>
+                      </div>
+                    )}
 
-                  <textarea
-                    id={`${baseId}-grph-dsl`}
-                    className="lore-dsl-textarea"
-                    value={dslDraft}
-                    onChange={(e) => setDslDraft(e.target.value)}
-                    spellCheck={false}
-                    aria-describedby={`${baseId}-grph-help`}
-                  />
+                    <textarea
+                      id={`${baseId}-grph-dsl`}
+                      className="lore-dsl-textarea"
+                      value={dslDraft}
+                      onChange={(e) => setDslDraft(e.target.value)}
+                      spellCheck={false}
+                      aria-describedby={`${baseId}-grph-help`}
+                    />
 
-                  <p id={`${baseId}-grph-help`} className="form-field__helper">
-                    Syntax: <code>node id [label=&quot;Name&quot;, type=&quot;location&quot;, pos(80, 90)]</code> and{" "}
-                    <code>from_id -&gt; to_id [label=&quot;relation&quot;]</code>.
-                  </p>
-                </aside>
+                    <p id={`${baseId}-grph-help`} className="form-field__helper">
+                      Syntax: <code>node id [label=&quot;Name&quot;, type=&quot;location&quot;, pos(80, 90)]</code> and{" "}
+                      <code>from_id -&gt; to_id [label=&quot;relation&quot;]</code>. Dragging nodes updates coordinates automatically.
+                    </p>
+                  </aside>
+                )}
               </div>
             )}
           </>

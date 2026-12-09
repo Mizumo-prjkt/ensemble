@@ -46,6 +46,7 @@ pub struct PluginInfoDto {
     pub allowed_domains: Vec<String>,
     pub scopes: Vec<PluginPermissionScopeDto>,
     pub toolbar_actions: Vec<PluginToolbarActionDto>,
+    pub context_menu_actions: Vec<PluginToolbarActionDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +136,7 @@ const BUILTIN_SAMPLE_PLUGINS: &[BuiltinSamplePlugin] = &[
             "# @description: Interactive custom UI window to insert AO3 chat bubbles and Work Skin CSS.\n",
             "\n",
             "@on_toolbar_click(\"Open Chat Bubble Builder UI\")\n",
+            "@on_context_menu(\"Chat Bubble from Selection\")\n",
             "def open_chat_builder():\n",
             "    sel = editor.get_selection()\n",
             "    ui.create_window(\"AO3 Chat Bubble & SMS Builder\", 480, 420)\n",
@@ -193,6 +195,7 @@ const BUILTIN_SAMPLE_PLUGINS: &[BuiltinSamplePlugin] = &[
             "    storage.set(\"last_word_count\", str(words))\n",
             "\n",
             "@on_toolbar_click(\"Chapter Stats Window\")\n",
+            "@on_context_menu(\"Chapter Reading Stats\")\n",
             "def show_stats_popup():\n",
             "    text = editor.get_plain_text()\n",
             "    words = editor.get_word_count()\n",
@@ -228,6 +231,7 @@ const BUILTIN_SAMPLE_PLUGINS: &[BuiltinSamplePlugin] = &[
             "# @description: Custom UI tool to insert ornamental AO3 scene breaks into the active chapter.\n",
             "\n",
             "@on_toolbar_click(\"Scene Break Inserter UI\")\n",
+            "@on_context_menu(\"Insert Scene Break\")\n",
             "def open_divider_ui():\n",
             "    ui.create_window(\"AO3 Scene Break Inserter\", 420, 320)\n",
             "    ui.add_label(\"lbl_prompt\", \"Customize or insert an ornamental scene divider:\")\n",
@@ -266,6 +270,7 @@ const BUILTIN_SAMPLE_PLUGINS: &[BuiltinSamplePlugin] = &[
             "# @description: Set chapter word goals stored in isolated storage with live progress UI.\n",
             "\n",
             "@on_toolbar_click(\"Word Goal Tracker UI\")\n",
+            "@on_context_menu(\"Word Goal Tracker\")\n",
             "def open_goal_ui():\n",
             "    saved_goal = storage.get(\"target_words\", \"2500\")\n",
             "    current = editor.get_word_count()\n",
@@ -302,6 +307,7 @@ const BUILTIN_SAMPLE_PLUGINS: &[BuiltinSamplePlugin] = &[
             "# @description: Inspect URLs for Cyrillic/homograph Character IDs and test mediated HTTPS requests.\n",
             "\n",
             "@on_toolbar_click(\"HTTPS & Link Security UI\")\n",
+            "@on_context_menu(\"Inspect Link Security\")\n",
             "def open_net_inspector():\n",
             "    ui.create_window(\"HTTPS & Character-ID Link Inspector\", 500, 420)\n",
             "    ui.add_label(\"lbl_info\", \"Enter an HTTPS URL to inspect its Unicode Character IDs or perform a mediated zero-redirect HTTPS request:\")\n",
@@ -374,6 +380,7 @@ fn build_scopes_for_metadata(meta: &PluginMetadata) -> Vec<PluginPermissionScope
 
 fn collect_installed_plugins(pm: &PluginManager) -> Vec<PluginInfoDto> {
     let actions = pm.toolbar_actions();
+    let ctx_actions = pm.context_menu_actions();
     pm.plugins()
         .into_iter()
         .map(|meta| {
@@ -386,6 +393,14 @@ fn collect_installed_plugins(pm: &PluginManager) -> Vec<PluginInfoDto> {
                 .collect();
             let scopes = build_scopes_for_metadata(&meta);
             let toolbar_actions = actions
+                .iter()
+                .filter(|a| a.plugin_id == meta.id)
+                .map(|a| PluginToolbarActionDto {
+                    label: a.label.clone(),
+                    func_name: a.func_name.clone(),
+                })
+                .collect();
+            let context_menu_actions = ctx_actions
                 .iter()
                 .filter(|a| a.plugin_id == meta.id)
                 .map(|a| PluginToolbarActionDto {
@@ -410,6 +425,7 @@ fn collect_installed_plugins(pm: &PluginManager) -> Vec<PluginInfoDto> {
                 allowed_domains,
                 scopes,
                 toolbar_actions,
+                context_menu_actions,
             }
         })
         .collect()
@@ -418,12 +434,14 @@ fn collect_installed_plugins(pm: &PluginManager) -> Vec<PluginInfoDto> {
 fn build_host_context(
     state: &AppState,
     widget_values: BTreeMap<String, String>,
+    selected_text: String,
 ) -> PluginHostContext {
     let ws_arc = state.handler.workspace();
     let ws = ws_arc.lock();
     let active_idx = ws.active_chapter_index;
     let Some(proj) = ws.project.as_ref() else {
         return PluginHostContext {
+            selected_text,
             ui_widget_values: widget_values,
             ..Default::default()
         };
@@ -457,7 +475,7 @@ fn build_host_context(
         current_chapter_title: title,
         current_chapter_html: html,
         current_plain_text: plain_text,
-        selected_text: String::new(),
+        selected_text,
         work_skin_css: proj.work_skin_css.clone(),
         word_count,
         chapters,
@@ -842,10 +860,11 @@ pub fn uninstall_plugin(
 pub fn run_plugin_action(
     plugin_id: String,
     func_name: String,
+    selected_text: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<PluginExecutionResultDto> {
-    let ctx = build_host_context(&state, BTreeMap::new());
+    let ctx = build_host_context(&state, BTreeMap::new(), selected_text.unwrap_or_default());
 
     let (actions, errors, quarantines) = {
         let mut pm = state.plugin_manager.lock();
@@ -867,7 +886,7 @@ pub fn run_plugin_action(
             )));
         }
 
-        pm.trigger_toolbar_action(&plugin_id, &func_name, &ctx);
+        pm.trigger_plugin_action(&plugin_id, &func_name, &ctx);
         (
             pm.take_emitted_actions(),
             pm.take_emitted_errors(),
@@ -905,7 +924,7 @@ pub fn trigger_plugin_widget_callback(
         }
     }
 
-    let ctx = build_host_context(&state, widget_values);
+    let ctx = build_host_context(&state, widget_values, String::new());
 
     let (actions, errors, quarantines) = {
         let mut pm = state.plugin_manager.lock();

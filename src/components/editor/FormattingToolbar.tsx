@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
+import type { PluginInfoDto } from "../../types/ipc";
+import { PopoverMenu, type PopoverMenuItem } from "../ui/PopoverMenu";
 import { WorkSkinClassPicker } from "./WorkSkinClassPicker";
 
 export interface FormattingToolbarProps {
   editor: Editor | null;
   disabled?: boolean;
   workSkinCss: string;
+  plugins?: PluginInfoDto[];
+  pinnedPluginIds?: string[];
   onApplyWorkSkinClass: (className: string, mode: "span" | "div") => void;
   onAddCustomWorkSkinClass?: (className: string, mode: "span" | "div") => void;
   onInsertImageHtml: (html: string) => void;
@@ -17,18 +21,28 @@ export interface FormattingToolbarProps {
     width?: number,
     height?: number,
   ) => Promise<string>;
+  onRunPluginAction?: (pluginId: string, funcName: string) => void;
+  onLaunchPluginSession?: (plugin: PluginInfoDto) => void;
+  onTogglePinPlugin?: (pluginId: string) => void;
+  onOpenPluginsManager?: () => void;
 }
 
 export function FormattingToolbar({
   editor,
   disabled = false,
   workSkinCss,
+  plugins = [],
+  pinnedPluginIds = [],
   onApplyWorkSkinClass,
   onAddCustomWorkSkinClass,
   onInsertImageHtml,
   onInsertSceneBreak,
   onInsertLink,
   onGenerateImageEmbed,
+  onRunPluginAction,
+  onLaunchPluginSession,
+  onTogglePinPlugin,
+  onOpenPluginsManager,
 }: FormattingToolbarProps) {
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const workSkinTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -36,12 +50,16 @@ export function FormattingToolbar({
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const linkPopoverRef = useRef<HTMLDivElement | null>(null);
   const imagePopoverRef = useRef<HTMLDivElement | null>(null);
+  const pluginPinBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pluginBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const [isNarrow, setIsNarrow] = useState(false);
   const [workSkinOpen, setWorkSkinOpen] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
   const [imagePopoverOpen, setImagePopoverOpen] = useState(false);
+  const [pluginPinsOpen, setPluginPinsOpen] = useState(false);
+  const [openPluginMenuId, setOpenPluginMenuId] = useState<string | null>(null);
 
   const [linkUrl, setLinkUrl] = useState("");
   const [linkLabel, setLinkLabel] = useState("");
@@ -461,6 +479,170 @@ export function FormattingToolbar({
         />
       </div>
 
+      {/* Optional Pinned Plugin Tools */}
+      {(() => {
+        const enabledPlugins = plugins.filter((p) => p.enabled && !p.quarantined);
+        if (isNarrow || enabledPlugins.length === 0) return null;
+
+        const pinnedSet = new Set(pinnedPluginIds);
+        const pinnedPlugins = enabledPlugins.filter((p) => pinnedSet.has(p.id));
+        const pinMenuItems: PopoverMenuItem[] = enabledPlugins.map((plugin) => ({
+          id: `pin-plugin-${plugin.id}`,
+          label: plugin.name,
+          icon: pinnedSet.has(plugin.id) ? "keep" : "keep_off",
+          checked: pinnedSet.has(plugin.id),
+          onSelect: () => {
+            onTogglePinPlugin?.(plugin.id);
+            setPluginPinsOpen(false);
+          },
+        }));
+        if (onOpenPluginsManager) {
+          pinMenuItems.push(
+            { type: "divider", id: "pin-plugin-div" },
+            {
+              id: "pin-open-manager",
+              label: "Manage Plugins & Samples...",
+              icon: "extension",
+              onSelect: () => {
+                setPluginPinsOpen(false);
+                onOpenPluginsManager();
+              },
+            },
+          );
+        }
+
+        return (
+          <>
+            <span className="toolbar-divider" aria-hidden="true" />
+            <div className="toolbar-plugin-strip" role="group" aria-label="Pinned plugin tools">
+              {pinnedPlugins.map((plugin) => {
+                const actions =
+                  plugin.toolbarActions.length > 0
+                    ? plugin.toolbarActions
+                    : plugin.contextMenuActions;
+                const multiActions = actions.length > 1;
+                const buttonLabel =
+                  actions.length === 1 ? actions[0].label : plugin.name;
+                const isMenuOpen = openPluginMenuId === plugin.id;
+
+                return (
+                  <div key={plugin.id} className="toolbar-popover-anchor">
+                    <button
+                      ref={(el) => {
+                        pluginBtnRefs.current[plugin.id] = el;
+                      }}
+                      type="button"
+                      className={`toolbar-plugin-btn${isMenuOpen ? " is-active" : ""}`}
+                      disabled={disabled}
+                      aria-haspopup={multiActions ? "menu" : undefined}
+                      aria-expanded={multiActions ? isMenuOpen : undefined}
+                      title={`${plugin.name}${actions.length === 1 ? `: ${actions[0].label}` : ""}`}
+                      onClick={() => {
+                        setWorkSkinOpen(false);
+                        setOverflowOpen(false);
+                        setLinkPopoverOpen(false);
+                        setImagePopoverOpen(false);
+                        setPluginPinsOpen(false);
+                        if (multiActions) {
+                          setOpenPluginMenuId((prev) =>
+                            prev === plugin.id ? null : plugin.id,
+                          );
+                        } else if (actions.length === 1) {
+                          onRunPluginAction?.(plugin.id, actions[0].funcName);
+                        } else {
+                          onLaunchPluginSession?.(plugin);
+                        }
+                      }}
+                    >
+                      <span className="material-symbols-rounded" aria-hidden="true">
+                        extension
+                      </span>
+                      <span className="toolbar-plugin-btn__label">{buttonLabel}</span>
+                      {multiActions && (
+                        <span className="material-symbols-rounded" aria-hidden="true">
+                          expand_more
+                        </span>
+                      )}
+                    </button>
+
+                    {multiActions && (
+                      <PopoverMenu
+                        open={isMenuOpen}
+                        onClose={() => setOpenPluginMenuId(null)}
+                        anchorRef={{ current: pluginBtnRefs.current[plugin.id] ?? null }}
+                        portal
+                        width={228}
+                        ariaLabel={`${plugin.name} actions`}
+                        items={[
+                          ...actions.map((act) => ({
+                            id: `toolbar-act-${plugin.id}-${act.funcName}`,
+                            label: act.label,
+                            icon: "play_arrow",
+                            onSelect: () => {
+                              setOpenPluginMenuId(null);
+                              onRunPluginAction?.(plugin.id, act.funcName);
+                            },
+                          })),
+                          ...(onTogglePinPlugin
+                            ? [
+                                { type: "divider" as const, id: `unpin-div-${plugin.id}` },
+                                {
+                                  id: `unpin-${plugin.id}`,
+                                  label: "Unpin from toolbar",
+                                  icon: "keep_off",
+                                  onSelect: () => {
+                                    setOpenPluginMenuId(null);
+                                    onTogglePinPlugin(plugin.id);
+                                  },
+                                },
+                              ]
+                            : []),
+                        ]}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="toolbar-popover-anchor">
+                <button
+                  ref={pluginPinBtnRef}
+                  type="button"
+                  className={`toolbar-icon-btn${pluginPinsOpen ? " is-active" : ""}`}
+                  disabled={disabled}
+                  aria-haspopup="menu"
+                  aria-expanded={pluginPinsOpen}
+                  aria-label="Pin plugin tools to toolbar"
+                  title="Pin plugin tools to toolbar"
+                  onClick={() => {
+                    setWorkSkinOpen(false);
+                    setOverflowOpen(false);
+                    setLinkPopoverOpen(false);
+                    setImagePopoverOpen(false);
+                    setOpenPluginMenuId(null);
+                    setPluginPinsOpen((prev) => !prev);
+                  }}
+                >
+                  <span className="material-symbols-rounded" aria-hidden="true">
+                    keep
+                  </span>
+                </button>
+                <PopoverMenu
+                  open={pluginPinsOpen}
+                  onClose={() => setPluginPinsOpen(false)}
+                  anchorRef={pluginPinBtnRef}
+                  portal
+                  align="right"
+                  width={256}
+                  ariaLabel="Pin plugin tools to toolbar"
+                  items={pinMenuItems}
+                />
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
       {/* Clear Formatting + Overflow */}
       <div className="toolbar-cluster toolbar-cluster-end">
         {!isNarrow && (
@@ -632,6 +814,63 @@ export function FormattingToolbar({
                     <span>Clear Format</span>
                   </button>
                 </div>
+                {(() => {
+                  const enabledPlugins = plugins.filter((p) => p.enabled && !p.quarantined);
+                  if (enabledPlugins.length === 0 && !onOpenPluginsManager) return null;
+                  const pinnedSet = new Set(pinnedPluginIds);
+                  const pinnedPlugins = enabledPlugins.filter((p) => pinnedSet.has(p.id));
+                  return (
+                    <>
+                      <div className="toolbar-overflow-divider" />
+                      <div className="toolbar-overflow-section-label">
+                        Plugins ({enabledPlugins.length})
+                      </div>
+                      <div className="toolbar-overflow-grid">
+                        {pinnedPlugins.map((plugin) => {
+                          const act =
+                            plugin.toolbarActions[0] ?? plugin.contextMenuActions[0];
+                          return (
+                            <button
+                              key={plugin.id}
+                              type="button"
+                              role="menuitem"
+                              className="toolbar-overflow-item"
+                              onClick={() => {
+                                setOverflowOpen(false);
+                                if (act) {
+                                  onRunPluginAction?.(plugin.id, act.funcName);
+                                } else {
+                                  onLaunchPluginSession?.(plugin);
+                                }
+                              }}
+                            >
+                              <span className="material-symbols-rounded" aria-hidden="true">
+                                extension
+                              </span>
+                              <span>{act ? act.label : plugin.name}</span>
+                            </button>
+                          );
+                        })}
+                        {onOpenPluginsManager && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="toolbar-overflow-item"
+                            onClick={() => {
+                              setOverflowOpen(false);
+                              onOpenPluginsManager();
+                            }}
+                          >
+                            <span className="material-symbols-rounded" aria-hidden="true">
+                              keep
+                            </span>
+                            <span>Manage Pins</span>
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>

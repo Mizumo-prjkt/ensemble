@@ -122,6 +122,7 @@ const browserFallbackState: {
     proseFontSize: 16,
     preserveTabState: true,
     contextMenuStyle: "material-expressive",
+    pinnedPluginIds: [],
   },
   themeState: {
     currentTheme: "reversi",
@@ -172,6 +173,7 @@ const browserFallbackState: {
       proseFontSize: 16,
       preserveTabState: true,
       contextMenuStyle: "material-expressive",
+      pinnedPluginIds: [],
     },
   },
   plugins: [
@@ -194,6 +196,7 @@ const browserFallbackState: {
         { label: "No Network", kind: "sandbox" },
       ],
       toolbarActions: [{ label: "Check Pacing", funcName: "on_check_pacing" }],
+      contextMenuActions: [{ label: "Check Selection Pacing", funcName: "on_check_pacing" }],
     },
   ],
   catalog: [
@@ -290,7 +293,9 @@ const browserFallbackState: {
           y: 90,
           width: 180,
           height: 76,
+          shape: "rounded",
           color: "#990000",
+          loreId: "ent-1",
           notes: "Primary meeting point in Chapter 1.",
         },
         {
@@ -301,12 +306,15 @@ const browserFallbackState: {
           y: 90,
           width: 170,
           height: 76,
+          shape: "rounded",
           color: "#157347",
+          loreId: "",
           notes: "Decommissioned lighthouse.",
         },
       ],
       connectors: [
         {
+          id: "conn_pier4_beacon",
           fromId: "pier4",
           toId: "beacon",
           label: "overlooks",
@@ -925,6 +933,7 @@ export const api = {
           allowedDomains: item.scopes.some((s) => s.kind === "network") ? ["archiveofourown.org"] : [],
           scopes: item.scopes,
           toolbarActions: [{ label: `Run ${item.name}`, funcName: "on_launch" }],
+          contextMenuActions: [{ label: item.name, funcName: "on_launch" }],
         });
       }
       onEvent?.({ event: "completed", data: { pluginId, success: true, message: "Installed" } });
@@ -952,8 +961,18 @@ export const api = {
     return structuredClone(browserFallbackState.plugins);
   },
 
-  async runPluginAction(pluginId: string, funcName: string): Promise<PluginExecutionResultDto> {
-    if (isTauriRuntime()) return invoke("run_plugin_action", { pluginId, funcName });
+  async runPluginAction(
+    pluginId: string,
+    funcName: string,
+    selectedText?: string,
+  ): Promise<PluginExecutionResultDto> {
+    if (isTauriRuntime()) {
+      return invoke("run_plugin_action", {
+        pluginId,
+        funcName,
+        selectedText: selectedText ?? null,
+      });
+    }
     const p = browserFallbackState.plugins.find((x) => x.id === pluginId);
     return {
       workspaceModified: false,
@@ -968,7 +987,9 @@ export const api = {
           {
             id: "lbl_info",
             kind: "label",
-            text: `Sandboxed plugin "${p?.name ?? pluginId}" executed cleanly.`,
+            text: selectedText
+              ? `Sandboxed plugin "${p?.name ?? pluginId}" received selection (${selectedText.length} chars).`
+              : `Sandboxed plugin "${p?.name ?? pluginId}" executed cleanly.`,
             value: "",
             callback: null,
           },
@@ -1093,6 +1114,114 @@ export const api = {
   async updateLoreGraphDsl(dsl: string): Promise<LoreWorkspaceDto> {
     if (isTauriRuntime()) return invoke("update_lore_graph_dsl", { dsl });
     browserFallbackState.lore.graph.rawDsl = dsl;
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async upsertLoreGraphNode(payload: {
+    id?: string;
+    label: string;
+    nodeType: string;
+    x: number;
+    y: number;
+    color?: string;
+    notes?: string;
+    loreId?: string;
+  }): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) {
+      return invoke("upsert_lore_graph_node", {
+        id: payload.id ?? null,
+        label: payload.label,
+        nodeType: payload.nodeType,
+        x: payload.x,
+        y: payload.y,
+        color: payload.color ?? null,
+        notes: payload.notes ?? null,
+        loreId: payload.loreId ?? null,
+      });
+    }
+    const existingIdx = payload.id
+      ? browserFallbackState.lore.graph.nodes.findIndex((n) => n.id === payload.id)
+      : -1;
+    const node = {
+      id: payload.id || `node_${Date.now().toString(36)}`,
+      label: payload.label,
+      nodeType: payload.nodeType,
+      x: Math.round(payload.x),
+      y: Math.round(payload.y),
+      width: 170,
+      height: 75,
+      shape: "rounded",
+      color: payload.color || "#3b82f6",
+      loreId: payload.loreId || "",
+      notes: payload.notes || "",
+    };
+    if (existingIdx >= 0) {
+      browserFallbackState.lore.graph.nodes[existingIdx] = {
+        ...browserFallbackState.lore.graph.nodes[existingIdx],
+        ...node,
+      };
+    } else {
+      browserFallbackState.lore.graph.nodes.push(node);
+    }
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async moveLoreGraphNode(id: string, x: number, y: number): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) return invoke("move_lore_graph_node", { id, x, y });
+    const target = browserFallbackState.lore.graph.nodes.find((n) => n.id === id);
+    if (target) {
+      target.x = Math.round(x);
+      target.y = Math.round(y);
+    }
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async deleteLoreGraphNode(id: string): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) return invoke("delete_lore_graph_node", { id });
+    browserFallbackState.lore.graph.nodes = browserFallbackState.lore.graph.nodes.filter(
+      (n) => n.id !== id,
+    );
+    browserFallbackState.lore.graph.connectors = browserFallbackState.lore.graph.connectors.filter(
+      (c) => c.fromId !== id && c.toId !== id,
+    );
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async connectLoreGraphNodes(
+    fromId: string,
+    toId: string,
+    arrow = "->",
+    label = "related",
+  ): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) {
+      return invoke("connect_lore_graph_nodes", { fromId, toId, arrow, label });
+    }
+    browserFallbackState.lore.graph.connectors.push({
+      id: `conn_${fromId}_${toId}_${Date.now()}`,
+      fromId,
+      toId,
+      label,
+      style: arrow,
+    });
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async deleteLoreGraphConnector(id: string): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) return invoke("delete_lore_graph_connector", { id });
+    browserFallbackState.lore.graph.connectors = browserFallbackState.lore.graph.connectors.filter(
+      (c) => c.id !== id,
+    );
+    return structuredClone(browserFallbackState.lore);
+  },
+
+  async autoLayoutLoreGraph(): Promise<LoreWorkspaceDto> {
+    if (isTauriRuntime()) return invoke("auto_layout_lore_graph");
+    browserFallbackState.lore.graph.nodes.forEach((n, idx) => {
+      const col = idx % 3;
+      const row = Math.floor(idx / 3);
+      n.x = 60 + col * 240;
+      n.y = 80 + row * 130;
+    });
     return structuredClone(browserFallbackState.lore);
   },
 

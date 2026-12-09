@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ChapterSummaryDto } from "../../types/ipc";
+import type { ChapterSummaryDto, PluginInfoDto } from "../../types/ipc";
 import { Button } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { PopoverMenu, type PopoverMenuItem } from "../ui/PopoverMenu";
@@ -17,12 +17,31 @@ export interface WorkspaceSidebarProps {
   loadingChapters?: boolean;
   snapshotCount?: number;
   pluginCount?: number;
+  plugins?: PluginInfoDto[];
+  pinnedPluginIds?: string[];
+  activePluginId?: string | null;
+  onLaunchPlugin?: (plugin: PluginInfoDto) => void;
+  onTogglePinPlugin?: (pluginId: string) => void;
+  onBrowsePluginSamples?: () => void;
   onSelectChapter: (index: number) => void;
   onAddChapter: () => void;
   onRenameChapter: (index: number, title: string) => void;
   onDeleteChapter: (index: number) => void;
   onDuplicateChapter?: (index: number) => void;
   onReorderChapter: (fromIndex: number, toIndex: number) => void;
+}
+
+function getPluginMonogram(name: string): string {
+  const words = name
+    .replace(/[^a-zA-Z0-9\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0] ?? ""}${words[1][0] ?? ""}`.toUpperCase();
+  }
+  const compact = (words[0] || "PL").slice(0, 2);
+  return compact.toUpperCase();
 }
 
 interface DestinationItem {
@@ -36,7 +55,7 @@ const DESTINATION_ITEMS: DestinationItem[] = [
   { id: "chapters", label: "Chapters", icon: "view_list" },
   { id: "lore", label: "Lore & Notes", icon: "account_tree" },
   { id: "snapshots", label: "Snapshots", icon: "history" },
-  { id: "plugins", label: "Plugins", icon: "extension" },
+  { id: "plugins", label: "Manage Plugins", icon: "extension" },
   { id: "settings", label: "Settings", icon: "tune", shortcut: "Ctrl+," },
 ];
 
@@ -50,6 +69,12 @@ export function WorkspaceSidebar({
   loadingChapters = false,
   snapshotCount,
   pluginCount,
+  plugins = [],
+  pinnedPluginIds = [],
+  activePluginId = null,
+  onLaunchPlugin,
+  onTogglePinPlugin,
+  onBrowsePluginSamples,
   onSelectChapter,
   onAddChapter,
   onRenameChapter,
@@ -58,11 +83,19 @@ export function WorkspaceSidebar({
   onReorderChapter,
 }: WorkspaceSidebarProps) {
   const [chaptersOpen, setChaptersOpen] = useState(true);
+  const [pluginsOpen, setPluginsOpen] = useState(true);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [openMenuIndex, setOpenMenuIndex] = useState<number | null>(null);
+  const [railPluginsMenuOpen, setRailPluginsMenuOpen] = useState(false);
   const menuAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const railMorePluginsRef = useRef<HTMLButtonElement | null>(null);
+
+  const enabledPlugins = useMemo(
+    () => plugins.filter((p) => p.enabled && !p.quarantined),
+    [plugins],
+  );
 
   const startRename = (index: number, currentTitle: string) => {
     setEditingIndex(index);
@@ -206,6 +239,79 @@ export function WorkspaceSidebar({
             );
           })}
         </nav>
+
+        {enabledPlugins.length > 0 && onLaunchPlugin && (
+          <>
+            <span className="workspace-rail__divider" aria-hidden="true" />
+            <div className="workspace-rail__plugins" aria-label="Active plugin sessions">
+              {enabledPlugins.slice(0, 4).map((plugin) => {
+                const isSessionActive = activePluginId === plugin.id;
+                const isPinned = pinnedPluginIds.includes(plugin.id);
+                const statusHint = isPinned ? "Pinned to toolbar" : "Active plugin";
+                return (
+                  <div key={plugin.id} className="workspace-rail__item-wrap">
+                    <button
+                      type="button"
+                      className={`workspace-rail__plugin-btn${isSessionActive ? " is-active" : ""}`}
+                      aria-label={`${plugin.name} (${statusHint})`}
+                      aria-pressed={isSessionActive}
+                      onClick={() => onLaunchPlugin(plugin)}
+                    >
+                      {isSessionActive && (
+                        <span className="workspace-active-bar" aria-hidden="true" />
+                      )}
+                      <span className="workspace-rail__plugin-mono" aria-hidden="true">
+                        {getPluginMonogram(plugin.name)}
+                      </span>
+                    </button>
+                    <span className="workspace-rail__tooltip" role="tooltip">
+                      <span>{plugin.name}</span>
+                      <kbd className="workspace-rail__kbd">
+                        {isPinned ? "Pinned" : "Session"}
+                      </kbd>
+                    </span>
+                  </div>
+                );
+              })}
+
+              {enabledPlugins.length > 4 && (
+                <div className="workspace-rail__item-wrap">
+                  <button
+                    ref={railMorePluginsRef}
+                    type="button"
+                    className="workspace-rail__btn"
+                    aria-label={`All active plugins (${enabledPlugins.length})`}
+                    aria-haspopup="menu"
+                    aria-expanded={railPluginsMenuOpen}
+                    onClick={() => setRailPluginsMenuOpen((prev) => !prev)}
+                  >
+                    <Icon name="more_horiz" size={18} />
+                  </button>
+                  <span className="workspace-rail__tooltip" role="tooltip">
+                    <span>All Active Plugins ({enabledPlugins.length})</span>
+                  </span>
+
+                  <PopoverMenu
+                    open={railPluginsMenuOpen}
+                    onClose={() => setRailPluginsMenuOpen(false)}
+                    anchorRef={railMorePluginsRef}
+                    portal
+                    align="left"
+                    width={220}
+                    ariaLabel="Active plugin sessions"
+                    items={enabledPlugins.map((plugin) => ({
+                      id: `rail-plug-${plugin.id}`,
+                      label: plugin.name,
+                      icon: "extension",
+                      checked: activePluginId === plugin.id,
+                      onSelect: () => onLaunchPlugin(plugin),
+                    }))}
+                  />
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </aside>
     );
   }
@@ -361,6 +467,117 @@ export function WorkspaceSidebar({
                     items={chapterMenuItems}
                   />
                 </>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Active Plugins Accordion */}
+        <section className="sidebar-accordion" aria-label="Active Plugins">
+          <div className="sidebar-accordion__bar">
+            <button
+              type="button"
+              className="sidebar-accordion__toggle"
+              aria-expanded={pluginsOpen}
+              onClick={() => setPluginsOpen((prev) => !prev)}
+            >
+              <Icon
+                name={pluginsOpen ? "keyboard_arrow_down" : "chevron_right"}
+                size={16}
+                className="sidebar-accordion__chevron"
+              />
+              <span className="sidebar-accordion__title">
+                Active Plugins ({enabledPlugins.length})
+              </span>
+            </button>
+            <Button
+              variant="icon"
+              size="sm"
+              icon="tune"
+              aria-label="Open plugin manager"
+              title="Manage plugins & samples"
+              onClick={() => onSelectDestination("plugins")}
+            />
+          </div>
+
+          {pluginsOpen && (
+            <div className="sidebar-accordion__panel">
+              {enabledPlugins.length === 0 ? (
+                <div className="sidebar-plugin-empty">
+                  <p className="sidebar-plugin-empty__text">No active plugins loaded.</p>
+                  <Button
+                    variant="outlined"
+                    size="sm"
+                    icon="science"
+                    onClick={() =>
+                      onBrowsePluginSamples
+                        ? onBrowsePluginSamples()
+                        : onSelectDestination("plugins")
+                    }
+                  >
+                    Browse Samples
+                  </Button>
+                </div>
+              ) : (
+                <ul className="sidebar-plugin-list" role="list">
+                  {enabledPlugins.map((plugin) => {
+                    const isSessionActive = activePluginId === plugin.id;
+                    const isPinned = pinnedPluginIds.includes(plugin.id);
+                    const primaryHint =
+                      plugin.toolbarActions[0]?.label ||
+                      plugin.contextMenuActions[0]?.label ||
+                      "Open session";
+
+                    return (
+                      <li
+                        key={plugin.id}
+                        className={`sidebar-plugin-row${isSessionActive ? " is-active" : ""}`}
+                      >
+                        {isSessionActive && (
+                          <span className="workspace-active-bar" aria-hidden="true" />
+                        )}
+                        <button
+                          type="button"
+                          className="sidebar-plugin-row__launch"
+                          title={`Run ${plugin.name}: ${primaryHint}`}
+                          onClick={() =>
+                            onLaunchPlugin
+                              ? onLaunchPlugin(plugin)
+                              : onSelectDestination("plugins")
+                          }
+                        >
+                          <Icon name="extension" size={15} className="sidebar-plugin-row__icon" />
+                          <span className="sidebar-plugin-row__text">
+                            <span className="sidebar-plugin-row__name">{plugin.name}</span>
+                            <span className="sidebar-plugin-row__meta">
+                              {isPinned ? "Pinned to toolbar" : primaryHint}
+                            </span>
+                          </span>
+                        </button>
+
+                        {onTogglePinPlugin && (
+                          <button
+                            type="button"
+                            className={`sidebar-plugin-row__pin${isPinned ? " is-pinned" : ""}`}
+                            aria-pressed={isPinned}
+                            aria-label={
+                              isPinned
+                                ? `Unpin ${plugin.name} from toolbar`
+                                : `Pin ${plugin.name} to toolbar`
+                            }
+                            title={isPinned ? "Unpin from toolbar" : "Pin to toolbar"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePinPlugin(plugin.id);
+                            }}
+                          >
+                            <Icon name="push_pin" size={14} filled={isPinned} />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
             </div>
           )}

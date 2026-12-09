@@ -405,6 +405,58 @@
   width: 100%;
 }
 
+.workspace-rail__divider {
+  width: 24px;
+  height: 1px;
+  background-color: var(--color-border-subtle);
+  flex-shrink: 0;
+}
+
+.workspace-rail__plugins {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: auto;
+  padding-bottom: 4px;
+}
+
+.workspace-rail__plugin-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 34px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-base);
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  transition:
+    background-color var(--motion-fast),
+    border-color var(--motion-fast),
+    color var(--motion-fast);
+}
+
+.workspace-rail__plugin-btn:hover {
+  background-color: var(--color-surface-container-high);
+  border-color: var(--color-border-outline);
+}
+
+.workspace-rail__plugin-btn.is-active {
+  background-color: var(--color-accent-tonal-bg);
+  color: var(--color-accent-on-tonal);
+  border-color: var(--color-accent-text);
+}
+
+.workspace-rail__plugin-mono {
+  letter-spacing: 0.02em;
+}
+
 .workspace-rail__item-wrap {
   position: relative;
   display: flex;
@@ -771,6 +823,135 @@
   color: var(--color-accent-on-tonal);
 }
 
+/* Active Plugin Sessions in Expanded Sidebar */
+.sidebar-plugin-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-base);
+  border: 1px solid var(--color-border-subtle);
+}
+
+.sidebar-plugin-empty__text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-text-secondary);
+}
+
+.sidebar-plugin-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidebar-plugin-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-md);
+  transition: background-color var(--motion-fast);
+}
+
+.sidebar-plugin-row:hover {
+  background-color: var(--color-surface-container-high);
+}
+
+.sidebar-plugin-row.is-active {
+  background-color: var(--color-accent-tonal-bg);
+}
+
+.sidebar-plugin-row__launch {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 10px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-primary);
+  text-align: left;
+  font-family: var(--font-ui);
+}
+
+.sidebar-plugin-row__icon {
+  color: var(--color-accent-text);
+  flex-shrink: 0;
+}
+
+.sidebar-plugin-row.is-active .sidebar-plugin-row__icon {
+  color: var(--color-accent-on-tonal);
+}
+
+.sidebar-plugin-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sidebar-plugin-row__name {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-plugin-row.is-active .sidebar-plugin-row__name {
+  font-weight: 600;
+  color: var(--color-accent-on-tonal);
+}
+
+.sidebar-plugin-row__meta {
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-plugin-row.is-active .sidebar-plugin-row__meta {
+  color: var(--color-accent-on-tonal);
+  opacity: 0.85;
+}
+
+.sidebar-plugin-row__pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.sidebar-plugin-row__pin:hover {
+  background-color: var(--color-surface-elevated);
+  color: var(--color-text-primary);
+}
+
+.sidebar-plugin-row__pin.is-pinned {
+  color: var(--color-accent-text);
+}
+
 /* 28px Bottom Status Bar */
 .statusbar {
   height: var(--statusbar-height);
@@ -838,8 +1019,9 @@
 .statusbar__plugin-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -848,6 +1030,7 @@
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
 }
 
 .statusbar__plugin-btn:hover {

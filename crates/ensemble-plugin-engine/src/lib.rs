@@ -15,7 +15,8 @@ pub use guard::{ResourceGuard, ResourceLimits, ScriptTrap};
 pub use lexer::{ScriptLexer, Token, TokenType};
 pub use logger::PluginLogger;
 pub use manager::{
-    PluginManager, PluginMetadata, PluginToolbarAction, SecurityQuarantineEvent,
+    PluginContextMenuAction, PluginManager, PluginMetadata, PluginToolbarAction,
+    SecurityQuarantineEvent,
 };
 pub use parser::{AstNode, BlockNode, DecoratorNode, FuncDefNode, ScriptParser};
 pub use permissions::{

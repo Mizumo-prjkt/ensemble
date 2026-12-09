@@ -211,6 +211,7 @@ pub fn get_help_topics() -> AppResult<Vec<HelpTopicDto>> {
   <li><strong>Resource Watchdog:</strong> Each invocation is bounded to an 8 MB heap limit and 150,000 instructions / 250 ms timeout.</li>
   <li><strong>Isolated Storage (<code>storage.*</code>):</strong> Per-plugin UIDP storage capped at 5 MB with strict key validation.</li>
   <li><strong>Safe UI Windows (<code>ui.*</code>):</strong> Build dialogs from curated labels, inputs, text areas, and callback buttons without direct DOM or OS access.</li>
+  <li><strong>Editor Accessibility:</strong> Decorate functions with <code>@on_toolbar_click("Label")</code> or <code>@on_context_menu("Label")</code>, or call <code>ui.register_context_menu("Label", "callback")</code> to surface tools under the editor right-click <strong>Plugins</strong> menu and sidebar session list.</li>
 </ul>
 "#.to_string(),
         },

@@ -113,6 +113,7 @@ const DEFAULT_THEME_STATE: ThemeStateDto = {
     proseFontSize: 16,
     preserveTabState: true,
     contextMenuStyle: "material-expressive",
+    pinnedPluginIds: [],
   },
 };
 
@@ -202,7 +203,7 @@ export function App() {
   const [snapshotCount, setSnapshotCount] = useState(0);
 
   const [view, setView] = useState<AppView>("welcome");
-  const [pluginsTab, setPluginsTab] = useState<PluginsScreenTab>("marketplace");
+  const [pluginsTab, setPluginsTab] = useState<PluginsScreenTab>("installed");
   const [activeModal, setActiveModal] = useState<ActiveModal>("none");
   const [activePluginWindow, setActivePluginWindow] = useState<PluginWindowDescriptorDto | null>(
     null,
@@ -818,6 +819,82 @@ export function App() {
     [showToast, themePref],
   );
 
+  const handleTogglePinPlugin = useCallback(
+    async (pluginId: string) => {
+      const current = themeState.settings.pinnedPluginIds ?? [];
+      const isPinned = current.includes(pluginId);
+      const nextPinned = isPinned
+        ? current.filter((id) => id !== pluginId)
+        : [...current, pluginId];
+      await handleUpdateSettings({
+        ...themeState.settings,
+        pinnedPluginIds: nextPinned,
+      });
+      const targetName =
+        plugins.find((p) => p.id === pluginId)?.name ?? "Plugin";
+      showToast(
+        isPinned
+          ? `Unpinned "${targetName}" from formatting toolbar`
+          : `Pinned "${targetName}" to formatting toolbar`,
+        "info",
+      );
+    },
+    [handleUpdateSettings, plugins, showToast, themeState.settings],
+  );
+
+  const handleRunPluginAction = useCallback(
+    async (pluginId: string, funcName: string, selectedText?: string) => {
+      try {
+        const res = await api.runPluginAction(pluginId, funcName, selectedText);
+        if (res.openWindow) {
+          setActivePluginWindow(res.openWindow);
+          setActiveModal("plugin-window");
+        }
+        if (res.workspaceModified) {
+          const ws = await api.getWorkspaceState();
+          applyWorkspace(ws, false);
+        }
+        if (res.errors.length > 0) {
+          showToast(res.errors[0], "danger");
+        } else if (res.toastMessage || res.statusMessage) {
+          showToast(res.toastMessage ?? res.statusMessage ?? "", "success");
+        }
+        const refreshed = await api.listInstalledPlugins();
+        setPlugins(refreshed);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [applyWorkspace, showToast],
+  );
+
+  const handleOpenPluginSession = useCallback(
+    async (plugin: PluginInfoDto) => {
+      try {
+        const win = await api.getPluginWindow(plugin.id);
+        if (win) {
+          setActivePluginWindow(win);
+          setActiveModal("plugin-window");
+          return;
+        }
+      } catch {
+        // Fall through to invoking the primary declared action or opening Plugins view
+      }
+
+      const primaryAction =
+        plugin.toolbarActions[0] ?? plugin.contextMenuActions[0];
+      if (primaryAction) {
+        await handleRunPluginAction(plugin.id, primaryAction.funcName);
+        return;
+      }
+
+      setPluginsTab("installed");
+      setView("plugins");
+      showToast(`Opened ${plugin.name} in Plugins`, "info");
+    },
+    [handleRunPluginAction, showToast],
+  );
+
   const handleSidebarDestination = useCallback(
     (dest: WorkspaceDestination) => {
       if (dest === "chapters") setView("editor");
@@ -931,6 +1008,9 @@ export function App() {
     [plugins],
   );
 
+  const activePluginWindowId =
+    activeModal === "plugin-window" ? (activePluginWindow?.pluginId ?? null) : null;
+
   const surfaceThemeAttr =
     themeState.tokens.themeAttribute === "paper-light" ? "paper-light" : themeState.tokens.themeAttribute;
 
@@ -946,7 +1026,7 @@ export function App() {
             : view === "settings"
               ? "Settings & Preferences"
               : view === "plugins"
-                ? "Plugins & Marketplace"
+                ? "Plugins & Samples"
                 : view === "lore"
                   ? "Lore & Notes"
                   : workspace.activeChapter?.title
@@ -971,10 +1051,24 @@ export function App() {
           if (workspace.hasProject) setActiveModal("properties");
         }}
         onSaveProject={() => void handleSaveProject(false)}
-        onTogglePreview={() => setShowPreview((p) => !p)}
-        onCopyAo3Html={() => void handleCopyAo3Html()}
-        copyAo3MenuItems={copyAo3MenuItems}
-        onToggleDiagnostics={() => setDiagnosticsExpanded((v) => !v)}
+        onTogglePreview={
+          view === "editor" && workspace.hasProject
+            ? () => setShowPreview((p) => !p)
+            : undefined
+        }
+        onCopyAo3Html={
+          view === "editor" && workspace.hasProject
+            ? () => void handleCopyAo3Html()
+            : undefined
+        }
+        copyAo3MenuItems={
+          view === "editor" && workspace.hasProject ? copyAo3MenuItems : undefined
+        }
+        onToggleDiagnostics={
+          view === "editor" && workspace.hasProject
+            ? () => setDiagnosticsExpanded((v) => !v)
+            : undefined
+        }
         onSelectThemePreference={(pref) => void handleSelectThemePreference(pref)}
         onNewProject={() => void handleNewProject()}
         onOpenProject={() => void handleOpenProject()}
@@ -1028,6 +1122,15 @@ export function App() {
               loadingChapters={workspaceLoading}
               snapshotCount={snapshotCount}
               pluginCount={plugins.length}
+              plugins={plugins}
+              pinnedPluginIds={themeState.settings.pinnedPluginIds ?? []}
+              activePluginId={activePluginWindowId}
+              onLaunchPlugin={(plugin) => void handleOpenPluginSession(plugin)}
+              onTogglePinPlugin={(pluginId) => void handleTogglePinPlugin(pluginId)}
+              onBrowsePluginSamples={() => {
+                setPluginsTab("samples");
+                setView("plugins");
+              }}
               onSelectChapter={(idx) => void handleSelectChapter(idx)}
               onAddChapter={() => void handleAddChapter()}
               onRenameChapter={(idx, title) => void handleRenameChapter(idx, title)}
@@ -1052,6 +1155,8 @@ export function App() {
               proseFontSize={themeState.settings.proseFontSize}
               appTheme={surfaceThemeAttr}
               contextMenuStyle={themeState.settings.contextMenuStyle}
+              plugins={plugins}
+              pinnedPluginIds={themeState.settings.pinnedPluginIds ?? []}
               onChangeMenuStyle={(style: ContextMenuStyle) => {
                 void handleUpdateSettings({
                   ...themeState.settings,
@@ -1072,6 +1177,15 @@ export function App() {
                   showToast("Formatted chapter HTML", "success");
                 });
               }}
+              onRunPluginAction={(pid, fn, sel) =>
+                void handleRunPluginAction(pid, fn, sel)
+              }
+              onLaunchPluginSession={(plugin) => void handleOpenPluginSession(plugin)}
+              onTogglePinPlugin={(pid) => void handleTogglePinPlugin(pid)}
+              onOpenPluginsManager={() => {
+                setPluginsTab("installed");
+                setView("plugins");
+              }}
             />
           </div>
         )}
@@ -1081,6 +1195,7 @@ export function App() {
             themeState={themeState}
             mcpStatus={mcpStatus}
             hasActiveProject={workspace.hasProject}
+            showHeaderBack={false}
             onBackToEditor={() => setView(workspace.hasProject ? "editor" : "welcome")}
             onSetTheme={(theme) => {
               const mapped: ThemePreference =
@@ -1125,7 +1240,7 @@ export function App() {
               setView("plugins");
             }}
             onOpenMarketplace={() => {
-              setPluginsTab("marketplace");
+              setPluginsTab("samples");
               setView("plugins");
             }}
           />
@@ -1134,6 +1249,9 @@ export function App() {
         {view === "plugins" && (
           <PluginsScreen
             initialTab={pluginsTab}
+            showHeaderBack={false}
+            pinnedPluginIds={themeState.settings.pinnedPluginIds ?? []}
+            onTogglePinPlugin={(pid) => void handleTogglePinPlugin(pid)}
             onBack={() => setView(workspace.hasProject ? "editor" : "welcome")}
             onPluginsChanged={setPlugins}
             onWorkspaceUpdated={() => {
@@ -1151,6 +1269,7 @@ export function App() {
           <LoreScreen
             hasProject={workspace.hasProject}
             projectTitle={workspace.metadata?.title}
+            showHeaderBack={false}
             onBack={() => setView(workspace.hasProject ? "editor" : "welcome")}
             onWorkspaceDirty={() => {
               void api.getWorkspaceState().then((ws) => applyWorkspace(ws, false));

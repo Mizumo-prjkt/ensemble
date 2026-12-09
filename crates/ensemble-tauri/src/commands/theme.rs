@@ -50,6 +50,8 @@ pub struct AppSettingsDto {
     pub preserve_tab_state: bool,
     #[serde(default = "default_context_menu_style")]
     pub context_menu_style: String,
+    #[serde(default)]
+    pub pinned_plugin_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ struct UiPreferences {
     preserve_tab_state: bool,
     #[serde(default = "default_context_menu_style")]
     context_menu_style: String,
+    #[serde(default)]
+    pinned_plugin_ids: Vec<String>,
 }
 
 fn default_prose_font() -> String {
@@ -111,6 +115,17 @@ fn normalize_context_menu_style(raw: &str) -> String {
     }
 }
 
+fn normalize_pinned_plugin_ids(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
@@ -119,6 +134,7 @@ impl Default for UiPreferences {
             prose_font_size: default_prose_font_size(),
             preserve_tab_state: default_preserve_tab_state(),
             context_menu_style: default_context_menu_style(),
+            pinned_plugin_ids: Vec::new(),
         }
     }
 }
@@ -448,6 +464,7 @@ fn build_theme_state(tm: &ThemeManager) -> ThemeStateDto {
             prose_font_size: prefs.prose_font_size,
             preserve_tab_state: prefs.preserve_tab_state,
             context_menu_style: normalize_context_menu_style(&prefs.context_menu_style),
+            pinned_plugin_ids: normalize_pinned_plugin_ids(&prefs.pinned_plugin_ids),
         },
     }
 }
@@ -497,6 +514,7 @@ pub fn update_app_settings(settings: AppSettingsDto) -> AppResult<ThemeStateDto>
         prose_font_size: clamped_font_size,
         preserve_tab_state: settings.preserve_tab_state,
         context_menu_style: normalize_context_menu_style(&settings.context_menu_style),
+        pinned_plugin_ids: normalize_pinned_plugin_ids(&settings.pinned_plugin_ids),
     };
     prefs.save()?;
 

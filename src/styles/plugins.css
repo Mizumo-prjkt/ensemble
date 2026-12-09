@@ -308,7 +308,67 @@
   font-weight: 600;
 }
 
-/* 2x2 Marketplace Catalog Grid */
+/* Marketplace Coming Soon View */
+.marketplace-coming-soon {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-md);
+  max-width: 540px;
+  margin: var(--space-xl) auto;
+  padding: var(--space-xl);
+  background-color: var(--color-surface-container);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+}
+
+.marketplace-coming-soon__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 60px;
+  height: 60px;
+  border-radius: var(--radius-lg);
+  background-color: var(--color-accent-tonal-bg);
+  color: var(--color-accent-on-tonal);
+}
+
+.marketplace-coming-soon__title {
+  margin: 0;
+  font-family: var(--font-prose);
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 700;
+  color: var(--color-text-primary);
+}
+
+.marketplace-coming-soon__desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--color-text-secondary);
+}
+
+.marketplace-coming-soon__desc code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background-color: var(--color-surface-container-high);
+  color: var(--color-text-primary);
+}
+
+.marketplace-coming-soon__actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  margin-top: var(--space-xs);
+}
+
+/* 2x2 Sample Catalog Grid */
 .plugins-catalog-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

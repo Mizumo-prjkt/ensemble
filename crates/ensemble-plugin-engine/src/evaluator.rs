@@ -72,6 +72,7 @@ pub struct ScriptEvaluator {
     global_env: Arc<Mutex<Environment>>,
     on_chapter_change_funcs: Vec<Arc<FuncDefNode>>,
     on_toolbar_click_funcs: Vec<(String, Arc<FuncDefNode>)>,
+    on_context_menu_funcs: Vec<(String, Arc<FuncDefNode>)>,
     on_message_funcs: Vec<Arc<FuncDefNode>>,
 }
 
@@ -81,6 +82,7 @@ impl ScriptEvaluator {
             global_env,
             on_chapter_change_funcs: Vec::new(),
             on_toolbar_click_funcs: Vec::new(),
+            on_context_menu_funcs: Vec::new(),
             on_message_funcs: Vec::new(),
         }
     }
@@ -95,6 +97,10 @@ impl ScriptEvaluator {
 
     pub fn on_toolbar_click_funcs(&self) -> &[(String, Arc<FuncDefNode>)] {
         &self.on_toolbar_click_funcs
+    }
+
+    pub fn on_context_menu_funcs(&self) -> &[(String, Arc<FuncDefNode>)] {
+        &self.on_context_menu_funcs
     }
 
     pub fn on_message_funcs(&self) -> &[Arc<FuncDefNode>] {
@@ -203,6 +209,14 @@ impl ScriptEvaluator {
                             label = v.as_string();
                         }
                         self.on_toolbar_click_funcs
+                            .push((label, Arc::clone(fn_node)));
+                    } else if dec.name == "on_context_menu" {
+                        let mut label = fn_node.name.clone();
+                        if let Some(first_arg) = dec.arguments.first() {
+                            let v = self.eval_expr(first_arg, env, guard)?;
+                            label = v.as_string();
+                        }
+                        self.on_context_menu_funcs
                             .push((label, Arc::clone(fn_node)));
                     } else if dec.name == "on_message" {
                         self.on_message_funcs.push(Arc::clone(fn_node));

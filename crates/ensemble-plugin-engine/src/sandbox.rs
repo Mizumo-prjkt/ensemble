@@ -87,6 +87,7 @@ struct SandboxInner {
     permissions: PluginPermissions,
     context: PluginHostContext,
     pending_actions: Vec<PluginPendingAction>,
+    context_menu_actions: Vec<(String, String)>,
     security_violation: bool,
     violation_reason: String,
     violation_target_url: String,
@@ -161,6 +162,7 @@ impl PluginSandbox {
                 permissions: PluginPermissions::default(),
                 context: PluginHostContext::default(),
                 pending_actions: Vec::new(),
+                context_menu_actions: Vec::new(),
                 security_violation: false,
                 violation_reason: String::new(),
                 violation_target_url: String::new(),
@@ -209,6 +211,10 @@ impl PluginSandbox {
 
     pub fn plugin_id(&self) -> String {
         self.inner.lock().plugin_id.clone()
+    }
+
+    pub fn context_menu_actions(&self) -> Vec<(String, String)> {
+        self.inner.lock().context_menu_actions.clone()
     }
 
     pub fn build_root_environment(&self) -> Arc<Mutex<Environment>> {
@@ -1096,6 +1102,52 @@ impl PluginSandbox {
             ),
         );
 
+        let inner = Arc::clone(&self.inner);
+        ns.insert(
+            "register_context_menu".to_string(),
+            ScriptValue::from_native(
+                "ui.register_context_menu",
+                Arc::new(move |args, _guard| {
+                    let mut lock = inner.lock();
+                    if !lock.permissions.allow_ui {
+                        return Err(ScriptTrap::new(
+                            "PermissionError: UI access is disabled for this plugin",
+                            0,
+                        ));
+                    }
+                    if args.len() < 2 {
+                        return Err(ScriptTrap::new(
+                            "TypeError: ui.register_context_menu(label, callback_func_name) requires 2 arguments",
+                            0,
+                        ));
+                    }
+                    let label = args[0].as_string().trim().to_string();
+                    let func_name = args[1].as_string().trim().to_string();
+                    if label.is_empty() || func_name.is_empty() {
+                        return Err(ScriptTrap::new(
+                            "ValueError: ui.register_context_menu requires non-empty label and callback name",
+                            0,
+                        ));
+                    }
+                    if !lock
+                        .context_menu_actions
+                        .iter()
+                        .any(|(_, f)| f == &func_name)
+                    {
+                        lock.context_menu_actions.push((label.clone(), func_name.clone()));
+                    }
+                    PluginLogger::log_event(
+                        &lock.plugin_id,
+                        "UI",
+                        "register_context_menu",
+                        true,
+                        &format!("{} -> {}", label, func_name),
+                    );
+                    Ok(ScriptValue::None)
+                }),
+            ),
+        );
+
         ScriptValue::from_dict(ns)
     }
 
@@ -1139,6 +1191,52 @@ impl PluginSandbox {
                         },
                         ..Default::default()
                     });
+                    Ok(ScriptValue::None)
+                }),
+            ),
+        );
+
+        let inner = Arc::clone(&self.inner);
+        ns.insert(
+            "register_context_menu".to_string(),
+            ScriptValue::from_native(
+                "ui.register_context_menu",
+                Arc::new(move |args, _guard| {
+                    let mut lock = inner.lock();
+                    if !lock.permissions.allow_ui {
+                        return Err(ScriptTrap::new(
+                            "PermissionError: UI access is disabled for this plugin",
+                            0,
+                        ));
+                    }
+                    if args.len() < 2 {
+                        return Err(ScriptTrap::new(
+                            "TypeError: ui.register_context_menu(label, callback_func_name) requires 2 arguments",
+                            0,
+                        ));
+                    }
+                    let label = args[0].as_string().trim().to_string();
+                    let func_name = args[1].as_string().trim().to_string();
+                    if label.is_empty() || func_name.is_empty() {
+                        return Err(ScriptTrap::new(
+                            "ValueError: ui.register_context_menu requires non-empty label and callback name",
+                            0,
+                        ));
+                    }
+                    if !lock
+                        .context_menu_actions
+                        .iter()
+                        .any(|(_, f)| f == &func_name)
+                    {
+                        lock.context_menu_actions.push((label.clone(), func_name.clone()));
+                    }
+                    PluginLogger::log_event(
+                        &lock.plugin_id,
+                        "UI",
+                        "register_context_menu",
+                        true,
+                        &format!("{} -> {}", label, func_name),
+                    );
                     Ok(ScriptValue::None)
                 }),
             ),
@@ -1532,6 +1630,52 @@ impl PluginSandbox {
                         secondary_payload: secondary,
                         ..Default::default()
                     });
+                    Ok(ScriptValue::None)
+                }),
+            ),
+        );
+
+        let inner = Arc::clone(&self.inner);
+        ns.insert(
+            "register_context_menu".to_string(),
+            ScriptValue::from_native(
+                "ui.register_context_menu",
+                Arc::new(move |args, _guard| {
+                    let mut lock = inner.lock();
+                    if !lock.permissions.allow_ui {
+                        return Err(ScriptTrap::new(
+                            "PermissionError: UI access is disabled for this plugin",
+                            0,
+                        ));
+                    }
+                    if args.len() < 2 {
+                        return Err(ScriptTrap::new(
+                            "TypeError: ui.register_context_menu(label, callback_func_name) requires 2 arguments",
+                            0,
+                        ));
+                    }
+                    let label = args[0].as_string().trim().to_string();
+                    let func_name = args[1].as_string().trim().to_string();
+                    if label.is_empty() || func_name.is_empty() {
+                        return Err(ScriptTrap::new(
+                            "ValueError: ui.register_context_menu requires non-empty label and callback name",
+                            0,
+                        ));
+                    }
+                    if !lock
+                        .context_menu_actions
+                        .iter()
+                        .any(|(_, f)| f == &func_name)
+                    {
+                        lock.context_menu_actions.push((label.clone(), func_name.clone()));
+                    }
+                    PluginLogger::log_event(
+                        &lock.plugin_id,
+                        "UI",
+                        "register_context_menu",
+                        true,
+                        &format!("{} -> {}", label, func_name),
+                    );
                     Ok(ScriptValue::None)
                 }),
             ),

@@ -59,6 +59,13 @@ pub struct PluginToolbarAction {
     pub func_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PluginContextMenuAction {
+    pub plugin_id: String,
+    pub label: String,
+    pub func_name: String,
+}
+
 struct LoadedPluginInstance {
     meta: PluginMetadata,
     secret_uidp: String,
@@ -504,6 +511,39 @@ impl PluginManager {
         actions
     }
 
+    pub fn context_menu_actions(&self) -> Vec<PluginContextMenuAction> {
+        let mut actions = Vec::new();
+        for (id, inst) in &self.instances {
+            if !inst.meta.enabled {
+                continue;
+            }
+            let mut seen_funcs: Vec<String> = Vec::new();
+            if let Some(ref eval) = inst.evaluator {
+                for (label, fn_node) in eval.on_context_menu_funcs() {
+                    if !seen_funcs.contains(&fn_node.name) {
+                        seen_funcs.push(fn_node.name.clone());
+                        actions.push(PluginContextMenuAction {
+                            plugin_id: id.clone(),
+                            label: label.clone(),
+                            func_name: fn_node.name.clone(),
+                        });
+                    }
+                }
+            }
+            for (label, func_name) in inst.sandbox.context_menu_actions() {
+                if !seen_funcs.contains(&func_name) {
+                    seen_funcs.push(func_name.clone());
+                    actions.push(PluginContextMenuAction {
+                        plugin_id: id.clone(),
+                        label,
+                        func_name,
+                    });
+                }
+            }
+        }
+        actions
+    }
+
     pub fn notify_chapter_changed(&mut self, ctx: &PluginHostContext) {
         let ids: Vec<String> = self.instances.keys().cloned().collect();
         let mut all_actions = Vec::new();
@@ -570,6 +610,15 @@ impl PluginManager {
         func_name: &str,
         ctx: &PluginHostContext,
     ) {
+        self.trigger_plugin_action(plugin_id, func_name, ctx);
+    }
+
+    pub fn trigger_plugin_action(
+        &mut self,
+        plugin_id: &str,
+        func_name: &str,
+        ctx: &PluginHostContext,
+    ) {
         let mut all_actions = Vec::new();
         let mut trap_err = None;
 
@@ -582,21 +631,36 @@ impl PluginManager {
                 merged_ctx.ui_widget_values = inst.sandbox.host_context().ui_widget_values;
                 inst.sandbox.set_host_context(merged_ctx);
 
-                let funcs = eval.on_toolbar_click_funcs().to_vec();
-                for (_label, fn_node) in funcs {
-                    if fn_node.name == func_name {
-                        inst.guard.reset();
-                        if let Err(trap) = eval.invoke_function(&fn_node, &[], &mut inst.guard) {
-                            trap_err = Some(trap.to_string());
-                        } else {
-                            inst.meta.peak_memory_bytes = inst
-                                .meta
-                                .peak_memory_bytes
-                                .max(inst.guard.peak_memory_bytes());
-                            inst.meta.last_exec_ms = inst.guard.elapsed_ms();
-                            inst.meta.last_error.clear();
+                let target_fn = eval
+                    .on_toolbar_click_funcs()
+                    .iter()
+                    .chain(eval.on_context_menu_funcs().iter())
+                    .find(|(_, fn_node)| fn_node.name == func_name)
+                    .map(|(_, fn_node)| Arc::clone(fn_node))
+                    .or_else(|| {
+                        let env = Arc::clone(eval.global_env());
+                        let guard = env.lock();
+                        if !guard.has(func_name) {
+                            return None;
                         }
-                        break;
+                        if let Ok(ScriptValue::UserFunc(fn_node)) = guard.get(func_name, 0) {
+                            Some(fn_node)
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(fn_node) = target_fn {
+                    inst.guard.reset();
+                    if let Err(trap) = eval.invoke_function(&fn_node, &[], &mut inst.guard) {
+                        trap_err = Some(trap.to_string());
+                    } else {
+                        inst.meta.peak_memory_bytes = inst
+                            .meta
+                            .peak_memory_bytes
+                            .max(inst.guard.peak_memory_bytes());
+                        inst.meta.last_exec_ms = inst.guard.elapsed_ms();
+                        inst.meta.last_error.clear();
                     }
                 }
                 all_actions = inst.sandbox.take_pending_actions();
@@ -952,11 +1016,12 @@ impl PluginManager {
             "    storage.set(\"last_word_count\", str(words))\n",
             "\n",
             "@on_toolbar_click(\"Chapter Stats Window\")\n",
+            "@on_context_menu(\"Chapter Reading Stats\")\n",
             "def show_stats_popup():\n",
             "    text = editor.get_plain_text()\n",
             "    words = editor.get_word_count()\n",
             "    title = editor.get_chapter_title()\n",
-            "    ui.create_window(\"Chapter Statistics — \" + title, 420, 280)\n",
+            "    ui.create_window(\"Chapter Statistics: \" + title, 420, 280)\n",
             "    ui.add_label(\"lbl_title\", \"Chapter: \" + title)\n",
             "    ui.add_label(\"lbl_words\", \"Word Count: \" + str(words))\n",
             "    ui.add_label(\"lbl_chars\", \"Character Count: \" + str(len(text)))\n",

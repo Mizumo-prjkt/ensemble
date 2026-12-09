@@ -9,11 +9,17 @@ import {
 } from "react";
 import type { Editor } from "@tiptap/react";
 import { copyToClipboard, readFromClipboard } from "../../lib/tauri";
-import type { ContextMenuStyle, DiagnosticItemDto, EditorMode } from "../../types/ipc";
+import type {
+  ContextMenuStyle,
+  DiagnosticItemDto,
+  EditorMode,
+  PluginInfoDto,
+} from "../../types/ipc";
 import {
   ContextMenu,
   type ContextMenuFormatAction,
   type ContextMenuItem,
+  type ContextMenuSubmenuItem,
 } from "../ui/ContextMenu";
 import {
   RichTextEditor,
@@ -42,6 +48,8 @@ export interface EditorWorkspaceProps {
   proseFontSize?: number;
   appTheme?: "reversi" | "paper-light" | "darker";
   contextMenuStyle?: ContextMenuStyle;
+  plugins?: PluginInfoDto[];
+  pinnedPluginIds?: string[];
   onChangeMenuStyle?: (style: ContextMenuStyle) => void;
   onModeChange: (mode: EditorMode) => void;
   onChapterHtmlChange: (html: string) => void;
@@ -55,6 +63,10 @@ export interface EditorWorkspaceProps {
     height?: number,
   ) => Promise<string>;
   onFormatHtml?: () => void;
+  onRunPluginAction?: (pluginId: string, funcName: string, selectedText?: string) => void;
+  onLaunchPluginSession?: (plugin: PluginInfoDto) => void;
+  onTogglePinPlugin?: (pluginId: string) => void;
+  onOpenPluginsManager?: () => void;
 }
 
 const MODE_TABS: { id: EditorMode; label: string; icon: string }[] = [
@@ -79,6 +91,8 @@ export function EditorWorkspace({
   proseFontSize,
   appTheme = "reversi",
   contextMenuStyle = "material-expressive",
+  plugins = [],
+  pinnedPluginIds = [],
   onChangeMenuStyle,
   onModeChange,
   onChapterHtmlChange,
@@ -87,6 +101,10 @@ export function EditorWorkspace({
   onToggleDiagnosticsExpanded,
   onGenerateImageEmbed,
   onFormatHtml,
+  onRunPluginAction,
+  onLaunchPluginSession,
+  onTogglePinPlugin,
+  onOpenPluginsManager,
 }: EditorWorkspaceProps) {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -111,7 +129,8 @@ export function EditorWorkspace({
     x: number;
     y: number;
     targetMode: EditorMode;
-  }>({ open: false, x: 0, y: 0, targetMode: "rich" });
+    selectedText: string;
+  }>({ open: false, x: 0, y: 0, targetMode: "rich", selectedText: "" });
 
   const detectedWorkSkinClasses = useMemo(() => {
     const found = new Set<string>();
@@ -133,19 +152,107 @@ export function EditorWorkspace({
     (targetMode: EditorMode) => (event: ReactMouseEvent<HTMLDivElement>) => {
       event.preventDefault();
       event.stopPropagation();
+
+      let selectedText = "";
+      if (targetMode === "rich" && richEditorInstance) {
+        const { from, to } = richEditorInstance.state.selection;
+        if (to > from) {
+          selectedText = richEditorInstance.state.doc.textBetween(from, to, "\n");
+        }
+      } else if (targetMode === "html") {
+        selectedText = htmlEditorRef.current?.getSelectedText() ?? "";
+      } else if (targetMode === "css") {
+        selectedText = cssEditorRef.current?.getSelectedText() ?? "";
+      }
+
       setCtxMenu({
         open: true,
         x: event.clientX,
         y: event.clientY,
         targetMode,
+        selectedText,
       });
     },
-    [],
+    [richEditorInstance],
   );
 
   const closeContextMenu = useCallback(() => {
     setCtxMenu((prev) => ({ ...prev, open: false }));
   }, []);
+
+  const pluginsSubmenuItem: ContextMenuItem | null = useMemo(() => {
+    const enabledPlugins = plugins.filter((p) => p.enabled && !p.quarantined);
+    if (!onRunPluginAction && !onLaunchPluginSession && !onOpenPluginsManager) {
+      return null;
+    }
+
+    const pluginChildren: ContextMenuSubmenuItem[] = [];
+    for (const plugin of enabledPlugins) {
+      const actions =
+        plugin.contextMenuActions.length > 0
+          ? plugin.contextMenuActions
+          : plugin.toolbarActions;
+
+      if (actions.length > 0) {
+        for (const act of actions) {
+          pluginChildren.push({
+            id: `ctx-plugin-${plugin.id}-${act.funcName}`,
+            label: act.label,
+            icon: "extension",
+            submeta: plugin.name,
+            onSelect: () => {
+              onRunPluginAction?.(
+                plugin.id,
+                act.funcName,
+                ctxMenu.selectedText || undefined,
+              );
+            },
+          });
+        }
+      } else if (onLaunchPluginSession) {
+        pluginChildren.push({
+          id: `ctx-plugin-open-${plugin.id}`,
+          label: `Open ${plugin.name}`,
+          icon: "open_in_new",
+          onSelect: () => onLaunchPluginSession(plugin),
+        });
+      }
+    }
+
+    if (pluginChildren.length === 0) {
+      pluginChildren.push({
+        id: "ctx-plugins-empty",
+        label: "No active plugins enabled",
+        icon: "info",
+        disabled: true,
+        onSelect: () => {},
+      });
+    }
+
+    if (onOpenPluginsManager) {
+      pluginChildren.push({
+        id: "ctx-plugins-manage",
+        label: "Manage Plugins & Samples...",
+        submeta: "Settings",
+        icon: "tune",
+        onSelect: onOpenPluginsManager,
+      });
+    }
+
+    return {
+      type: "submenu",
+      id: "ctx-plugins-root",
+      label: enabledPlugins.length > 0 ? `Plugins (${enabledPlugins.length})` : "Plugins",
+      icon: "extension",
+      children: pluginChildren,
+    };
+  }, [
+    ctxMenu.selectedText,
+    onLaunchPluginSession,
+    onOpenPluginsManager,
+    onRunPluginAction,
+    plugins,
+  ]);
 
   const menuStyleSubmenuItem: ContextMenuItem | null = useMemo(
     () =>
@@ -362,6 +469,10 @@ export function EditorWorkspace({
         },
       ];
 
+      if (pluginsSubmenuItem) {
+        items.push({ type: "divider", id: "ctx-rich-div-plugins" }, pluginsSubmenuItem);
+      }
+
       if (menuStyleSubmenuItem) {
         items.push({ type: "divider", id: "ctx-rich-div-2" }, menuStyleSubmenuItem);
       }
@@ -443,6 +554,10 @@ export function EditorWorkspace({
       },
     ];
 
+    if (pluginsSubmenuItem) {
+      codeItems.push({ type: "divider", id: "ctx-code-div-plugins" }, pluginsSubmenuItem);
+    }
+
     if (menuStyleSubmenuItem) {
       codeItems.push({ type: "divider", id: "ctx-code-div-2" }, menuStyleSubmenuItem);
     }
@@ -452,6 +567,7 @@ export function EditorWorkspace({
     ctxMenu.targetMode,
     richEditorInstance,
     detectedWorkSkinClasses,
+    pluginsSubmenuItem,
     menuStyleSubmenuItem,
     onFormatHtml,
   ]);
@@ -730,6 +846,8 @@ export function EditorWorkspace({
         <FormattingToolbar
           editor={richEditorInstance}
           workSkinCss={workSkinCss}
+          plugins={plugins}
+          pinnedPluginIds={pinnedPluginIds}
           onApplyWorkSkinClass={(className, mode) =>
             richEditorRef.current?.applyWorkSkinClass(className, mode)
           }
@@ -742,6 +860,10 @@ export function EditorWorkspace({
             richEditorRef.current?.insertLink(url, label)
           }
           onGenerateImageEmbed={onGenerateImageEmbed}
+          onRunPluginAction={(pid, fn) => onRunPluginAction?.(pid, fn)}
+          onLaunchPluginSession={onLaunchPluginSession}
+          onTogglePinPlugin={onTogglePinPlugin}
+          onOpenPluginsManager={onOpenPluginsManager}
         />
       )}
 
