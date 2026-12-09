@@ -150,7 +150,10 @@ pnpm install
 # 5. Build a production release with native installers
 (cd crates/ensemble-tauri && pnpm exec tauri build)
 
-# 6. Run typechecks, Rust Clippy, and all workspace tests
+# 6. Build and package a standalone Linux AppImage (builds dist/ + embeds assets via custom-protocol)
+./build.sh appimage release --cli
+
+# 7. Run typechecks, Rust Clippy, and all workspace tests
 pnpm typecheck && pnpm build
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

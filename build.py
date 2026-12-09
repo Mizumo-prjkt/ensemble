@@ -320,6 +320,13 @@ class EnsembleBuilder:
     def _is_release_profile(self) -> bool:
         return self.config.build_type.lower() in ("release", "relwithdebinfo", "minsizerel")
 
+    def _find_pkg_manager(self) -> Optional[str]:
+        for name in ("pnpm", "npm"):
+            found = shutil.which(name)
+            if found:
+                return found
+        return None
+
     def configure(self) -> int:
         bdir = self.config.resolved_build_dir()
         bdir.mkdir(parents=True, exist_ok=True)
@@ -328,7 +335,36 @@ class EnsembleBuilder:
 
         self.log(f"[CONFIG] Verifying Cargo workspace for {self.config.target.upper()} ({self.config.build_type})...")
         self.log(f"[VERSION] Full target version: {self.config.full_version()}")
+        if not self._find_pkg_manager():
+            self.log("[ERROR] Neither pnpm nor npm was found in PATH; install Node.js and pnpm to build the frontend.")
+            return 1
         return self.run_cmd(["cargo", "metadata", "--format-version", "1", "--no-deps"])
+
+    def build_frontend(self) -> int:
+        pkg_mgr = self._find_pkg_manager()
+        if not pkg_mgr:
+            self.log("[ERROR] Neither pnpm nor npm was found in PATH; cannot build frontend assets.")
+            return 1
+
+        pkg_name = Path(pkg_mgr).name.lower()
+        node_modules = REPO_ROOT / "node_modules"
+        if not node_modules.exists():
+            self.log(f"[FRONTEND] node_modules not found; installing frontend dependencies via {pkg_name}...")
+            install_cmd = [pkg_mgr, "install", "--frozen-lockfile"] if pkg_name.startswith("pnpm") else [pkg_mgr, "ci"]
+            ret = self.run_cmd(install_cmd)
+            if ret != 0:
+                return ret
+
+        self.log(f"[FRONTEND] Building Tauri frontend bundle into dist/ via {pkg_name}...")
+        ret = self.run_cmd([pkg_mgr, "run", "build"])
+        if ret != 0:
+            return ret
+
+        dist_index = REPO_ROOT / "dist" / "index.html"
+        if not dist_index.exists():
+            self.log(f"[ERROR] Frontend build finished without generating {dist_index}.")
+            return 1
+        return 0
 
     def build(self) -> int:
         bdir = self.config.resolved_build_dir()
@@ -336,14 +372,27 @@ class EnsembleBuilder:
         bdir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        cmd = ["cargo", "build", "--workspace", "--jobs", str(self.config.jobs)]
+        ret = self.build_frontend()
+        if ret != 0:
+            return ret
+
+        cmd = [
+            "cargo",
+            "build",
+            "-p",
+            "ensemble-tauri",
+            "--features",
+            "custom-protocol",
+            "--jobs",
+            str(self.config.jobs),
+        ]
         if self._is_release_profile():
             cmd.append("--release")
 
         if self.config.target == "windows" and platform.system() != "Windows":
             cmd.extend(["--target", "x86_64-pc-windows-gnu"])
 
-        self.log(f"[BUILD] Compiling Rust workspace for {self.config.target.upper()} ({self.config.build_type}) with {self.config.jobs} jobs...")
+        self.log(f"[BUILD] Compiling Tauri shell & workspace for {self.config.target.upper()} ({self.config.build_type}) with custom-protocol ({self.config.jobs} jobs)...")
         ret = self.run_cmd(cmd)
         if ret != 0:
             return ret
@@ -479,7 +528,7 @@ class EnsembleBuilder:
 
         if tool:
             self.log(f"[APPIMAGE] Generating {target_filename} with {tool}...")
-            env = {"ARCH": "x86_64"}
+            env = {"ARCH": "x86_64", "APPIMAGE_EXTRACT_AND_RUN": "1"}
             cmd = [str(tool)]
             if str(tool).endswith(".AppImage"):
                 cmd.append("--appimage-extract-and-run")
@@ -667,8 +716,12 @@ class EnsembleBuilder:
         license_file = REPO_ROOT / "LICENSE"
         if license_file.exists():
             defines["LicenseFile"] = self._tool_path(license_file, via_wine)
-        icon_file = REPO_ROOT / "src" / "icons" / "icon.ico"
-        if icon_file.exists():
+        icon_candidates = (
+            REPO_ROOT / "crates" / "ensemble-tauri" / "icons" / "icon.ico",
+            REPO_ROOT / "src" / "icons" / "icon.ico",
+        )
+        icon_file = next((p for p in icon_candidates if p.exists()), None)
+        if icon_file:
             defines["SetupIcon"] = self._tool_path(icon_file, via_wine)
 
         cmd = list(iscc) + [f"/D{k}={v}" for k, v in defines.items()]
@@ -714,7 +767,7 @@ class EnsembleBuilder:
 
         ret = self.configure()
         if ret != 0:
-            self.log(f"[FAILED] CMake configure failed with exit code {ret}")
+            self.log(f"[FAILED] Workspace configure failed with exit code {ret}")
             return ret
 
         ret = self.build()
@@ -1456,15 +1509,23 @@ class EnsembleBuildGui:
 
     def _on_click_test(self):
         def run_test_only(b: EnsembleBuilder):
-            b.configure()
-            b.build()
+            ret = b.configure()
+            if ret != 0:
+                return ret
+            ret = b.build()
+            if ret != 0:
+                return ret
             return b.test()
         self._run_worker(run_test_only)
 
     def _on_click_package(self):
         def run_package_only(b: EnsembleBuilder):
-            b.configure()
-            b.build()
+            ret = b.configure()
+            if ret != 0:
+                return ret
+            ret = b.build()
+            if ret != 0:
+                return ret
             if b.config.target in ("appimage", "linux"):
                 return b.package_appimage()
             elif b.config.target == "windows":
@@ -1504,16 +1565,16 @@ Note: flag values beginning with '-' must use the '=' form, e.g. --cxxflags="-O2
 
     parser.add_argument("shorthand", nargs="*", help="Optional shorthand commands (e.g. debug, release, test, clean, appimage, win, installer)")
     parser.add_argument("--target", "-t", choices=["linux", "windows", "appimage"], default="linux", help="Target platform / package format")
-    parser.add_argument("--build-type", "-b", choices=["Debug", "Release", "RelWithDebInfo", "MinSizeRel"], default="Debug", help="CMake build configuration")
-    parser.add_argument("--build-dir", default="", help="Path to CMake build directory")
+    parser.add_argument("--build-type", "-b", choices=["Debug", "Release", "RelWithDebInfo", "MinSizeRel"], default="Debug", help="Cargo build profile configuration")
+    parser.add_argument("--build-dir", default="", help="Path to staging/packaging build directory")
     parser.add_argument("--output-dir", "-o", default="", help="Output directory for binaries / packages")
-    parser.add_argument("--version-id", default=DEFAULT_VERSION, help="Base version ID override (default: 1.1.1)")
+    parser.add_argument("--version-id", default=DEFAULT_VERSION, help=f"Base version ID override (default: {DEFAULT_VERSION})")
     parser.add_argument("--localversion", default="", help="Localversion / codename tag (e.g. agnestachyon)")
     parser.add_argument("--cflags", default="", help='Custom C compiler flags, e.g. --cflags="-O2" (see --list-flags)')
     parser.add_argument("--cxxflags", default="", help='Custom C++ compiler flags, e.g. --cxxflags="-O2 -Wall" (see --list-flags)')
     parser.add_argument("--cmake-args", default="", help='Extra raw arguments forwarded to CMake, e.g. --cmake-args="-GNinja"')
     parser.add_argument("--clean", action="store_true", help="Clean build directory before configuring")
-    parser.add_argument("--test", dest="run_tests", action="store_true", help="Run ctest unit tests after building")
+    parser.add_argument("--test", dest="run_tests", action="store_true", help="Run Cargo workspace unit and integration tests after building")
     parser.add_argument("--package", action="store_true", help="Package distribution artifact (AppImage or zip)")
     parser.add_argument("--installer", action="store_true", help="Windows target: also build an Inno Setup installer (.exe)")
     parser.add_argument("--iscc", default="", help="Custom path to the Inno Setup compiler ISCC.exe (run via Wine on Linux)")
