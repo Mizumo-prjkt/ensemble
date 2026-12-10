@@ -1341,3 +1341,228 @@ fn test_bridge_replays_init_when_app_starts_before_initialized_notification() {
         server.stop();
     });
 }
+
+#[test]
+fn test_bridge_survives_app_close_and_reopen_cycles() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        // 1. Start Ensemble BEFORE the bridge connects (eager-attach path).
+        let server1 = McpServer::new();
+        let handler1 = McpHandler::new_with_config(
+            &server1,
+            McpSecurityConfig {
+                allow_mcp_access: true,
+                access_mode: McpAccessMode::ReadOnly,
+                ..Default::default()
+            },
+        );
+        handler1.open_new_project();
+        assert!(server1.start(0));
+
+        let (c_to_b_write, c_to_b_read) = tokio::io::duplex(8192);
+        let (b_to_c_write, b_to_c_read) = tokio::io::duplex(8192);
+        let bridge_handle =
+            tokio::spawn(async move { McpBridge::run_bridge_io(c_to_b_read, b_to_c_write).await });
+
+        let mut writer = BufWriter::new(c_to_b_write);
+        let mut reader = BufReader::new(b_to_c_read).lines();
+
+        // 2. Normal initialize + notifications/initialized + live tool call on server1.
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "PersistentHarness",
+                    "version": "1.0"
+                }
+            }
+        });
+        writer
+            .write_all(format!("{}\n", init_req).as_bytes())
+            .await
+            .expect("write init");
+        writer.flush().await.expect("flush init");
+
+        let init_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
+            .await
+            .expect("init timeout")
+            .expect("init io")
+            .expect("init eof");
+        let init_resp: Value = serde_json::from_str(&init_line).expect("init json");
+        assert_eq!(init_resp.get("id"), Some(&json!(1)));
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        writer
+            .write_all(format!("{}\n", notif).as_bytes())
+            .await
+            .expect("write notif");
+        writer.flush().await.expect("flush notif");
+
+        let call1 = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_project_summary",
+                "arguments": {}
+            }
+        });
+        writer
+            .write_all(format!("{}\n", call1).as_bytes())
+            .await
+            .expect("write call1");
+        writer.flush().await.expect("flush call1");
+
+        let resp1_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
+            .await
+            .expect("call1 timeout")
+            .expect("call1 io")
+            .expect("call1 eof");
+        let resp1: Value = serde_json::from_str(&resp1_line).expect("call1 json");
+        assert_eq!(resp1.get("id"), Some(&json!(2)));
+        assert!(resp1.get("error").is_none());
+
+        // 3. Close Ensemble (server1). Bridge must stay alive and answer offline error.
+        server1.stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let offline_call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_project_summary",
+                "arguments": {}
+            }
+        });
+        writer
+            .write_all(format!("{}\n", offline_call).as_bytes())
+            .await
+            .expect("write offline call");
+        writer.flush().await.expect("flush offline call");
+
+        let offline_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
+            .await
+            .expect("offline call timeout")
+            .expect("offline call io")
+            .expect("bridge unexpectedly exited when Ensemble closed");
+        let offline_resp: Value = serde_json::from_str(&offline_line).expect("offline json");
+        assert_eq!(offline_resp.get("id"), Some(&json!(3)));
+        assert_eq!(offline_resp.pointer("/error/code"), Some(&json!(-32001)));
+
+        // 4. Reopen Ensemble (server2) and send another request without restarting bridge.
+        let server2 = McpServer::new();
+        let handler2 = McpHandler::new_with_config(
+            &server2,
+            McpSecurityConfig {
+                allow_mcp_access: true,
+                access_mode: McpAccessMode::ReadOnly,
+                ..Default::default()
+            },
+        );
+        handler2.open_new_project();
+        assert!(server2.start(0));
+
+        let call2 = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "list_chapters",
+                "arguments": {}
+            }
+        });
+        writer
+            .write_all(format!("{}\n", call2).as_bytes())
+            .await
+            .expect("write call2");
+        writer.flush().await.expect("flush call2");
+
+        let resp2_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("call2 timeout")
+            .expect("call2 io")
+            .expect("call2 eof");
+        let resp2: Value = serde_json::from_str(&resp2_line).expect("call2 json");
+        assert_eq!(
+            resp2.get("id"),
+            Some(&json!(4)),
+            "expected live response id=4 without duplicate id=1, got: {}",
+            resp2
+        );
+        assert!(
+            resp2.pointer("/result/isError") != Some(&json!(true))
+                && resp2.get("error").is_none(),
+            "live call failed after reopen #1: {}",
+            resp2
+        );
+
+        // 5. Second close & immediate reopen (server2 -> server3) must also keep working.
+        server2.stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let server3 = McpServer::new();
+        let handler3 = McpHandler::new_with_config(
+            &server3,
+            McpSecurityConfig {
+                allow_mcp_access: true,
+                access_mode: McpAccessMode::ReadOnly,
+                ..Default::default()
+            },
+        );
+        handler3.open_new_project();
+        assert!(server3.start(0));
+
+        let call3 = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "get_project_summary",
+                "arguments": {}
+            }
+        });
+        writer
+            .write_all(format!("{}\n", call3).as_bytes())
+            .await
+            .expect("write call3");
+        writer.flush().await.expect("flush call3");
+
+        let resp3_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("call3 timeout")
+            .expect("call3 io")
+            .expect("call3 eof");
+        let resp3: Value = serde_json::from_str(&resp3_line).expect("call3 json");
+        assert_eq!(resp3.get("id"), Some(&json!(5)), "got: {}", resp3);
+        assert!(
+            resp3.pointer("/result/isError") != Some(&json!(true))
+                && resp3.get("error").is_none(),
+            "live call failed after reopen #2: {}",
+            resp3
+        );
+
+        drop(writer);
+        let code = tokio::time::timeout(Duration::from_secs(3), bridge_handle)
+            .await
+            .expect("bridge exit timeout")
+            .expect("bridge join");
+        assert_eq!(code, 0);
+        server3.stop();
+    });
+}

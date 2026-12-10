@@ -6,7 +6,7 @@ use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{timeout, Duration};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct OfflineHandshakeCache {
     init_request: Option<String>,
     initialized_notification: Option<String>,
@@ -32,6 +32,27 @@ fn is_initialize_request(raw_json: &str) -> bool {
         return false;
     };
     req.get("method").and_then(|v| v.as_str()) == Some("initialize") && req.get("id").is_some()
+}
+
+fn extract_request_id(raw_json: &str) -> Option<Value> {
+    let req: Value = serde_json::from_str(raw_json).ok()?;
+    let method = req.get("method").and_then(|v| v.as_str())?;
+    if method.is_empty() {
+        return None;
+    }
+    let id = req.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    Some(id.clone())
+}
+
+enum PumpOutcome {
+    Exit(i32),
+    IpcDisconnected {
+        pending_line: Option<String>,
+        retry_immediately: bool,
+    },
 }
 
 pub struct McpBridge;
@@ -235,57 +256,93 @@ impl McpBridge {
         W: AsyncWrite + Unpin,
     {
         let mut stdin_lines = BufReader::new(reader).lines();
-
-        let initial_ipc = Self::resolve_ipc_path();
-        if let Ok(stream) = connect_ipc(&initial_ipc).await {
-            return Self::pump_persistent_ipc(
-                &mut stdin_lines,
-                &mut writer,
-                stream,
-                None,
-                OfflineHandshakeCache::default(),
-            )
-            .await;
-        }
-
-        // Offline loop: keep answering basic discovery requests locally, cache the MCP
-        // handshake, and replay it once Ensemble becomes reachable so rmcp accepts calls.
         let mut handshake = OfflineHandshakeCache::default();
+        let mut next_pending: Option<(String, bool)> = None;
+        let mut try_eager_attach = true;
+
         loop {
-            let line = match stdin_lines.next_line().await {
-                Ok(Some(l)) => l,
-                Ok(None) => return 0,
-                Err(e) => {
-                    eprintln!("[MCP Bridge] stdin read error: {}", e);
-                    return 1;
+            if try_eager_attach {
+                try_eager_attach = false;
+                let initial_ipc = Self::resolve_ipc_path();
+                if let Ok(stream) = connect_ipc(&initial_ipc).await {
+                    match Self::pump_persistent_ipc(
+                        &mut stdin_lines,
+                        &mut writer,
+                        stream,
+                        None,
+                        OfflineHandshakeCache::default(),
+                        &mut handshake,
+                    )
+                    .await
+                    {
+                        PumpOutcome::Exit(code) => return code,
+                        PumpOutcome::IpcDisconnected {
+                            pending_line,
+                            retry_immediately,
+                        } => {
+                            if let Some(line) = pending_line {
+                                next_pending = Some((line, retry_immediately));
+                            }
+                        }
+                    }
                 }
-            };
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
             }
 
-            let ipc_path = Self::resolve_ipc_path();
-            if let Ok(stream) = connect_ipc(&ipc_path).await {
-                let replay = if is_initialize_request(trimmed) {
-                    OfflineHandshakeCache::default()
+            let (trimmed, allow_connect, is_retry) =
+                if let Some((line, allow_connect)) = next_pending.take() {
+                    (line, allow_connect, true)
                 } else {
-                    handshake
+                    let line = match stdin_lines.next_line().await {
+                        Ok(Some(l)) => l,
+                        Ok(None) => return 0,
+                        Err(e) => {
+                            eprintln!("[MCP Bridge] stdin read error: {}", e);
+                            return 1;
+                        }
+                    };
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    (t.to_string(), true, false)
                 };
-                return Self::pump_persistent_ipc(
-                    &mut stdin_lines,
-                    &mut writer,
-                    stream,
-                    Some(trimmed.to_string()),
-                    replay,
-                )
-                .await;
+
+            if allow_connect {
+                let ipc_path = Self::resolve_ipc_path();
+                if let Ok(stream) = connect_ipc(&ipc_path).await {
+                    let replay = if is_initialize_request(&trimmed) {
+                        OfflineHandshakeCache::default()
+                    } else {
+                        handshake.clone()
+                    };
+                    handshake.record(&trimmed);
+                    match Self::pump_persistent_ipc(
+                        &mut stdin_lines,
+                        &mut writer,
+                        stream,
+                        Some(trimmed),
+                        replay,
+                        &mut handshake,
+                    )
+                    .await
+                    {
+                        PumpOutcome::Exit(code) => return code,
+                        PumpOutcome::IpcDisconnected {
+                            pending_line,
+                            retry_immediately,
+                        } => {
+                            if let Some(line) = pending_line {
+                                next_pending = Some((line, !is_retry && retry_immediately));
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
 
-            handshake.record(trimmed);
+            handshake.record(&trimmed);
 
-            if let Some(resp) = Self::handle_offline_message(trimmed) {
+            if let Some(resp) = Self::handle_offline_message(&trimmed) {
                 let out = format!("{}\n", resp);
                 if writer.write_all(out.as_bytes()).await.is_err() || writer.flush().await.is_err()
                 {
@@ -295,13 +352,35 @@ impl McpBridge {
         }
     }
 
+    async fn emit_disconnected_errors<W>(writer: &mut W, in_flight_ids: &[Value]) -> bool
+    where
+        W: AsyncWrite + Unpin,
+    {
+        for id in in_flight_ids {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": "Ensemble is not running or closed before completing the request. Reopen Ensemble and retry."
+                }
+            });
+            let out = format!("{}\n", err_resp);
+            if writer.write_all(out.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     async fn pump_persistent_ipc<R, W>(
         stdin_lines: &mut tokio::io::Lines<BufReader<R>>,
         writer: &mut W,
         stream: IpcStream,
         first_line: Option<String>,
-        handshake: OfflineHandshakeCache,
-    ) -> i32
+        replay_handshake: OfflineHandshakeCache,
+        live_handshake: &mut OfflineHandshakeCache,
+    ) -> PumpOutcome
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -309,7 +388,7 @@ impl McpBridge {
         let (ipc_read, mut ipc_write) = tokio::io::split(stream);
         let mut ipc_lines = BufReader::new(ipc_read).lines();
 
-        if let Some(init_line) = handshake.init_request {
+        if let Some(init_line) = replay_handshake.init_request {
             let expected_id = serde_json::from_str::<Value>(&init_line)
                 .ok()
                 .and_then(|v| v.get("id").cloned());
@@ -317,7 +396,10 @@ impl McpBridge {
             if ipc_write.write_all(payload.as_bytes()).await.is_err()
                 || ipc_write.flush().await.is_err()
             {
-                return 1;
+                return PumpOutcome::IpcDisconnected {
+                    pending_line: first_line,
+                    retry_immediately: false,
+                };
             }
 
             // Consume and drop the duplicate initialize response so the client does not receive
@@ -325,14 +407,25 @@ impl McpBridge {
             loop {
                 let line = match timeout(Duration::from_secs(5), ipc_lines.next_line()).await {
                     Ok(Ok(Some(l))) => l,
-                    Ok(Ok(None)) => return 0,
+                    Ok(Ok(None)) => {
+                        return PumpOutcome::IpcDisconnected {
+                            pending_line: first_line,
+                            retry_immediately: false,
+                        };
+                    }
                     Ok(Err(e)) => {
                         eprintln!("[MCP Bridge] IPC initialize replay read error: {}", e);
-                        return 1;
+                        return PumpOutcome::IpcDisconnected {
+                            pending_line: first_line,
+                            retry_immediately: false,
+                        };
                     }
                     Err(_) => {
                         eprintln!("[MCP Bridge] Timed out waiting for replayed initialize response");
-                        return 1;
+                        return PumpOutcome::IpcDisconnected {
+                            pending_line: first_line,
+                            retry_immediately: false,
+                        };
                     }
                 };
                 let trimmed = line.trim();
@@ -351,26 +444,36 @@ impl McpBridge {
                 let fwd = format!("{}\n", trimmed);
                 if writer.write_all(fwd.as_bytes()).await.is_err() || writer.flush().await.is_err()
                 {
-                    return 1;
+                    return PumpOutcome::Exit(1);
                 }
             }
 
-            if let Some(notif_line) = handshake.initialized_notification {
+            if let Some(notif_line) = replay_handshake.initialized_notification {
                 let payload = format!("{}\n", notif_line);
                 if ipc_write.write_all(payload.as_bytes()).await.is_err()
                     || ipc_write.flush().await.is_err()
                 {
-                    return 1;
+                    return PumpOutcome::IpcDisconnected {
+                        pending_line: first_line,
+                        retry_immediately: false,
+                    };
                 }
             }
         }
 
+        let mut in_flight_ids: Vec<Value> = Vec::new();
         if let Some(line) = first_line {
             let payload = format!("{}\n", line);
             if ipc_write.write_all(payload.as_bytes()).await.is_err()
                 || ipc_write.flush().await.is_err()
             {
-                return 1;
+                return PumpOutcome::IpcDisconnected {
+                    pending_line: Some(line),
+                    retry_immediately: true,
+                };
+            }
+            if let Some(id) = extract_request_id(&line) {
+                in_flight_ids.push(id);
             }
         }
 
@@ -387,13 +490,23 @@ impl McpBridge {
                             if ipc_write.write_all(payload.as_bytes()).await.is_err()
                                 || ipc_write.flush().await.is_err()
                             {
-                                return 1;
+                                if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                                    return PumpOutcome::Exit(1);
+                                }
+                                return PumpOutcome::IpcDisconnected {
+                                    pending_line: Some(trimmed.to_string()),
+                                    retry_immediately: true,
+                                };
+                            }
+                            live_handshake.record(trimmed);
+                            if let Some(id) = extract_request_id(trimmed) {
+                                in_flight_ids.push(id);
                             }
                         }
-                        Ok(None) => return 0,
+                        Ok(None) => return PumpOutcome::Exit(0),
                         Err(e) => {
                             eprintln!("[MCP Bridge] stdin error: {}", e);
-                            return 1;
+                            return PumpOutcome::Exit(1);
                         }
                     }
                 }
@@ -404,17 +517,40 @@ impl McpBridge {
                             if trimmed.is_empty() {
                                 continue;
                             }
+                            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                if val.get("method").is_none() {
+                                    if let Some(resp_id) = val.get("id") {
+                                        if let Some(pos) = in_flight_ids.iter().position(|id| id == resp_id) {
+                                            in_flight_ids.remove(pos);
+                                        }
+                                    }
+                                }
+                            }
                             let payload = format!("{}\n", trimmed);
                             if writer.write_all(payload.as_bytes()).await.is_err()
                                 || writer.flush().await.is_err()
                             {
-                                return 1;
+                                return PumpOutcome::Exit(1);
                             }
                         }
-                        Ok(None) => return 0,
+                        Ok(None) => {
+                            if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                                return PumpOutcome::Exit(1);
+                            }
+                            return PumpOutcome::IpcDisconnected {
+                                pending_line: None,
+                                retry_immediately: false,
+                            };
+                        }
                         Err(e) => {
                             eprintln!("[MCP Bridge] IPC read error: {}", e);
-                            return 1;
+                            if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                                return PumpOutcome::Exit(1);
+                            }
+                            return PumpOutcome::IpcDisconnected {
+                                pending_line: None,
+                                retry_immediately: false,
+                            };
                         }
                     }
                 }
