@@ -1,10 +1,22 @@
 use crate::server::McpServer;
+use crate::tools::get_mcp_all_tool_definitions;
 use crate::transport::ipc::{connect_ipc, default_ipc_path, IpcStream};
 use rmcp::model::ProtocolVersion;
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::time::{timeout, Duration};
+use tokio::time::{interval_at, timeout, Duration, Instant};
+
+const OFFLINE_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
+fn offline_reconnect_interval() -> Duration {
+    if let Ok(raw) = std::env::var("ENSEMBLE_MCP_RECONNECT_INTERVAL_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.max(10));
+        }
+    }
+    OFFLINE_RECONNECT_INTERVAL
+}
 
 #[derive(Default, Clone)]
 struct OfflineHandshakeCache {
@@ -298,6 +310,10 @@ impl McpBridge {
         let mut handshake = OfflineHandshakeCache::default();
         let mut next_pending: Option<(String, bool)> = None;
         let mut try_eager_attach = true;
+        let reconnect_period = offline_reconnect_interval();
+        let mut reconnect_ticker =
+            interval_at(Instant::now() + reconnect_period, reconnect_period);
+        reconnect_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             if try_eager_attach {
@@ -322,6 +338,7 @@ impl McpBridge {
                             if let Some(line) = pending_line {
                                 next_pending = Some((line, retry_immediately));
                             }
+                            reconnect_ticker.reset();
                         }
                     }
                 }
@@ -331,19 +348,51 @@ impl McpBridge {
                 if let Some((line, allow_connect)) = next_pending.take() {
                     (line, allow_connect, true)
                 } else {
-                    let line = match stdin_lines.next_line().await {
-                        Ok(Some(l)) => l,
-                        Ok(None) => return 0,
-                        Err(e) => {
-                            eprintln!("[MCP Bridge] stdin read error: {}", e);
-                            return 1;
+                    tokio::select! {
+                        line_res = stdin_lines.next_line() => {
+                            let line = match line_res {
+                                Ok(Some(l)) => l,
+                                Ok(None) => return 0,
+                                Err(e) => {
+                                    eprintln!("[MCP Bridge] stdin read error: {}", e);
+                                    return 1;
+                                }
+                            };
+                            let t = line.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            (t.to_string(), true, false)
                         }
-                    };
-                    let t = line.trim();
-                    if t.is_empty() {
-                        continue;
+                        _ = reconnect_ticker.tick() => {
+                            let ipc_path = Self::resolve_ipc_path();
+                            if let Ok(stream) = connect_ipc(&ipc_path).await {
+                                let replay = handshake.clone();
+                                match Self::pump_persistent_ipc(
+                                    &mut stdin_lines,
+                                    &mut writer,
+                                    stream,
+                                    None,
+                                    replay,
+                                    &mut handshake,
+                                )
+                                .await
+                                {
+                                    PumpOutcome::Exit(code) => return code,
+                                    PumpOutcome::IpcDisconnected {
+                                        pending_line,
+                                        retry_immediately,
+                                    } => {
+                                        if let Some(line) = pending_line {
+                                            next_pending = Some((line, retry_immediately));
+                                        }
+                                        reconnect_ticker.reset();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
-                    (t.to_string(), true, false)
                 };
 
             if allow_connect {
@@ -373,6 +422,7 @@ impl McpBridge {
                             if let Some(line) = pending_line {
                                 next_pending = Some((line, !is_retry && retry_immediately));
                             }
+                            reconnect_ticker.reset();
                             continue;
                         }
                     }
@@ -673,7 +723,7 @@ impl McpBridge {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "tools": []
+                    "tools": get_mcp_all_tool_definitions()
                 }
             }),
             "resources/list" => json!({

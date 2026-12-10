@@ -1111,6 +1111,7 @@ async fn read_bridge_until_id(
 fn test_bridge_replays_cached_handshake_when_app_starts_later() {
     let _guard = TEST_SERIAL_LOCK.lock();
     let _env = TestEnv::new();
+    let _reconnect_guard = EnvVarGuard::set(&[("ENSEMBLE_MCP_RECONNECT_INTERVAL_MS", "25")]);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1130,7 +1131,7 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
         let mut notifications = Vec::new();
 
         // 1. Bridge starts before Ensemble: offline stub negotiates 2025-11-25,
-        //    returns empty tool list, and returns isError=true for tools/call.
+        //    lists all tools (compatible with non-refreshing harnesses), and returns isError=true on calls.
         let init_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1188,8 +1189,8 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(0),
-            "offline tools/list must not mislead client with full tool list: {}",
+            Some(34),
+            "offline tools/list must keep exposing full tool list for harnesses that cache at startup: {}",
             list_resp
         );
 
@@ -1221,7 +1222,7 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .unwrap_or("");
         assert!(err_text.contains("not running"), "got: {}", err_text);
 
-        // 2. Now launch Ensemble's MCP server while the bridge stays open.
+        // 2. Now launch Ensemble's MCP server while the client stays completely IDLE.
         let server = McpServer::new();
         let handler = McpHandler::new_with_config(
             &server,
@@ -1234,8 +1235,39 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
         handler.open_new_project();
         assert!(server.start(0));
 
-        // 3. Subsequent request must succeed via replayed handshake without leaking duplicate id=1,
-        //    and notify the harness that tools and resources lists changed.
+        // 3. Even before sending any new request from the client, the offline reconnect watcher
+        //    must connect, replay initialize+initialized, and emit list_changed notifications.
+        let mut idle_notifs = Vec::new();
+        while idle_notifs.len() < 2 {
+            let line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
+                .await
+                .expect("idle list_changed timeout (bridge did not reconnect proactively)")
+                .expect("idle read io")
+                .expect("idle unexpected eof");
+            let val: Value = serde_json::from_str(line.trim()).expect("idle json");
+            assert!(
+                val.get("id").is_none(),
+                "must not leak duplicate initialize response while idle: {}",
+                val
+            );
+            if let Some(m) = val.get("method").and_then(|v| v.as_str()) {
+                idle_notifs.push(m.to_string());
+            }
+        }
+        assert!(
+            idle_notifs.iter().any(|m| m == "notifications/tools/list_changed"),
+            "missing notifications/tools/list_changed while idle: {:?}",
+            idle_notifs
+        );
+        assert!(
+            idle_notifs
+                .iter()
+                .any(|m| m == "notifications/resources/list_changed"),
+            "missing notifications/resources/list_changed while idle: {:?}",
+            idle_notifs
+        );
+
+        // 4. Subsequent request succeeds over the replayed session without leaking duplicate id=1.
         let live_call = json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -1252,20 +1284,6 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
         writer.flush().await.expect("flush live call");
 
         let live_resp = read_bridge_until_id(&mut reader, 4, &mut notifications).await;
-        assert!(
-            notifications
-                .iter()
-                .any(|m| m == "notifications/tools/list_changed"),
-            "expected notifications/tools/list_changed on reconnect, got: {:?}",
-            notifications
-        );
-        assert!(
-            notifications
-                .iter()
-                .any(|m| m == "notifications/resources/list_changed"),
-            "expected notifications/resources/list_changed on reconnect, got: {:?}",
-            notifications
-        );
         assert!(
             live_resp.pointer("/result/isError") != Some(&json!(true))
                 && live_resp.get("error").is_none(),
@@ -1300,7 +1318,7 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        assert!(tool_count > 10, "expected full live tool list after start, got {}", tool_count);
+        assert_eq!(tool_count, 34);
 
         drop(writer);
         let code = tokio::time::timeout(Duration::from_secs(3), bridge_handle)
