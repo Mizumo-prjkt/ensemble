@@ -89,7 +89,13 @@ pub struct UpdateProjectMetadataArgs {
 #[tool_router(router = project_tool_router, vis = "pub(crate)")]
 impl EnsembleMcpService {
     #[tool(
-        description = "Retrieves high-level metadata about the currently open AO3 project in Ensemble."
+        description = "Retrieves high-level metadata about the currently open AO3 project in Ensemble.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_project_summary(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "get_project_summary") {
@@ -125,7 +131,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Retrieves the current AO3 Work Skin CSS stylesheet for the project.")]
+    #[tool(
+        description = "Retrieves the current AO3 Work Skin CSS stylesheet for the project.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_workskin_css(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "get_workskin_css") {
             return err;
@@ -143,7 +157,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Updates the AO3 Work Skin CSS stylesheet for the project.")]
+    #[tool(
+        description = "Updates the AO3 Work Skin CSS stylesheet for the project.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn set_workskin_css(
         &self,
         Parameters(args): Parameters<SetWorkskinCssArgs>,
@@ -222,7 +244,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Runs the AO3 HTML and CSS linter across chapters and Work Skin CSS, returning errors and warnings."
+        description = "Runs the AO3 HTML and CSS linter across chapters and Work Skin CSS, returning errors and warnings.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_problems(&self, Parameters(args): Parameters<GetProblemsArgs>) -> CallToolResult {
         if let Err(err) = check_read(self, "get_problems") {
@@ -301,7 +329,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Retrieves the revision history commits recorded inside the .ao3proj archive.")]
+    #[tool(
+        description = "Retrieves the revision history commits recorded inside the .ao3proj archive.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_project_history(
         &self,
         Parameters(args): Parameters<GetProjectHistoryArgs>,
@@ -326,7 +362,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Appends a new revision snapshot commit to the project's internal history log.")]
+    #[tool(
+        description = "Appends a new revision snapshot commit to the project's internal history log.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     async fn add_history_commit(
         &self,
         Parameters(args): Parameters<AddHistoryCommitArgs>,
@@ -387,7 +431,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Computes unified diffs across chapters and Work Skin between two snapshot commits or against live working state."
+        description = "Computes unified diffs across chapters and Work Skin between two snapshot commits or against live working state.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_snapshot_diff(
         &self,
@@ -414,7 +464,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Probes active Local IPC, optional Streamable HTTP endpoint, and discovery metadata status."
+        description = "Probes active Local IPC, optional Streamable HTTP endpoint, and discovery metadata status.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn test_firewall_connection(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "test_firewall_connection") {
@@ -425,7 +481,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Refreshes the UI editors or (when explicitly permitted and fromDisk=true) reloads the open .ao3proj archive from disk."
+        description = "Refreshes the UI editors or (when explicitly permitted and fromDisk=true) reloads the open .ao3proj archive from disk.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn reload_project(
         &self,
@@ -531,7 +593,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Captures a preview screenshot (currently migrating to the Tauri v2 WebView and unavailable via MCP)."
+        description = "Captures a preview screenshot (currently migrating to the Tauri v2 WebView and unavailable via MCP).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_preview_screenshot(
         &self,
@@ -546,7 +614,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Updates standard AO3 work metadata (title, author, rating, warnings, categories, fandoms, relationships, characters, tags)."
+        description = "Updates standard AO3 work metadata (title, author, rating, warnings, categories, fandoms, relationships, characters, tags).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn update_project_metadata(
         &self,

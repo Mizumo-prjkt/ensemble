@@ -61,7 +61,13 @@ pub struct InsertImageEmbedArgs {
 #[tool_router(router = media_tool_router, vis = "pub(crate)")]
 impl EnsembleMcpService {
     #[tool(
-        description = "Lists external image embeds across all chapters or a single specified chapter."
+        description = "Lists external image embeds across all chapters or a single specified chapter.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_image_embeds(
         &self,
@@ -130,7 +136,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Inserts an escaped, AO3-compliant external image embed tag into a chapter."
+        description = "Inserts an escaped, AO3-compliant external image embed tag into a chapter.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn insert_image_embed(
         &self,

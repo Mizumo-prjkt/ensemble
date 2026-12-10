@@ -85,7 +85,13 @@ pub struct GetAgentHistoryArgs {
 #[tool_router(router = agentic_tool_router, vis = "pub(crate)")]
 impl EnsembleMcpService {
     #[tool(
-        description = "Lists all AI agents currently connected to the Ensemble MCP server along with their roles, models, and status."
+        description = "Lists all AI agents currently connected to the Ensemble MCP server along with their roles, models, and status.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_agent_presence(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "get_agent_presence") {
@@ -116,7 +122,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Registers or updates the calling AI agent's identity (name, model, role, and current status) in Ensemble."
+        description = "Registers or updates the calling AI agent's identity (name, model, role, and current status) in Ensemble.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn register_agent_presence(
         &self,
@@ -181,7 +193,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Retrieves a summary of the project's encrypted agentic workspace.")]
+    #[tool(
+        description = "Retrieves a summary of the project's encrypted agentic workspace.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_agentic_summary(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "get_agentic_summary") {
             return err;
@@ -215,7 +235,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Reads a file from the project's agentic workspace.")]
+    #[tool(
+        description = "Reads a file from the project's agentic workspace.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn read_agentic_file(
         &self,
         Parameters(args): Parameters<ReadAgenticFileArgs>,
@@ -250,7 +278,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Writes or updates a file in the project's encrypted agentic workspace.")]
+    #[tool(
+        description = "Writes or updates a file in the project's encrypted agentic workspace.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     async fn write_agentic_file(
         &self,
         Parameters(args): Parameters<WriteAgenticFileArgs>,
@@ -370,7 +406,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Appends an audit entry to the project's agentic history log.")]
+    #[tool(
+        description = "Appends an audit entry to the project's agentic history log.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     async fn append_agent_history(
         &self,
         Parameters(args): Parameters<AppendAgentHistoryArgs>,
@@ -459,7 +503,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Broadcasts a real-time reasoning thought or critique to Ensemble's AI activity monitor."
+        description = "Broadcasts a real-time reasoning thought or critique to Ensemble's AI activity monitor.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn post_agent_thought(
         &self,
@@ -525,7 +575,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Retrieves the chronological audit log of AI agent actions and thoughts.")]
+    #[tool(
+        description = "Retrieves the chronological audit log of AI agent actions and thoughts.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_agent_history(
         &self,
         Parameters(args): Parameters<GetAgentHistoryArgs>,

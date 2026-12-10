@@ -1612,3 +1612,150 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
         server3.stop();
     });
 }
+
+#[test]
+fn test_tool_annotations_and_lore_schema_requirements() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            ..Default::default()
+        },
+    );
+    handler.open_new_project();
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "SchemaInspector", "1.0").await;
+
+        let list_resp = client.request("tools/list", json!({})).await;
+        let tools = list_resp
+            .pointer("/result/tools")
+            .and_then(|v| v.as_array())
+            .expect("tools array");
+        assert_eq!(tools.len(), 34);
+
+        let expected_read_only = [
+            "get_project_summary",
+            "get_workskin_css",
+            "get_problems",
+            "get_project_history",
+            "get_snapshot_diff",
+            "test_firewall_connection",
+            "get_preview_screenshot",
+            "list_chapters",
+            "get_chapter",
+            "get_lore_graph",
+            "get_lore_data",
+            "get_agent_presence",
+            "get_agentic_summary",
+            "read_agentic_file",
+            "get_agent_history",
+            "list_image_embeds",
+        ];
+        let expected_destructive = ["delete_chapter", "reload_project", "manage_lore_data"];
+
+        for tool in tools {
+            let name = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .expect("tool name");
+            let ann = tool
+                .get("annotations")
+                .unwrap_or_else(|| panic!("missing annotations on tool '{}'", name));
+            let ro = ann.get("readOnlyHint").and_then(|v| v.as_bool());
+            let dest = ann.get("destructiveHint").and_then(|v| v.as_bool());
+            let open_world = ann.get("openWorldHint").and_then(|v| v.as_bool());
+
+            assert_eq!(
+                open_world,
+                Some(false),
+                "expected openWorldHint=false for '{}'",
+                name
+            );
+            if expected_read_only.contains(&name) {
+                assert_eq!(ro, Some(true), "expected readOnlyHint=true for '{}'", name);
+                assert_eq!(
+                    dest,
+                    Some(false),
+                    "expected destructiveHint=false for read tool '{}'",
+                    name
+                );
+            } else if expected_destructive.contains(&name) {
+                assert_eq!(
+                    ro,
+                    Some(false),
+                    "expected readOnlyHint=false for '{}'",
+                    name
+                );
+                assert_eq!(
+                    dest,
+                    Some(true),
+                    "expected destructiveHint=true for '{}'",
+                    name
+                );
+            } else {
+                assert_eq!(
+                    ro,
+                    Some(false),
+                    "expected readOnlyHint=false for mutating tool '{}'",
+                    name
+                );
+                assert_eq!(
+                    dest,
+                    Some(false),
+                    "expected destructiveHint=false for non-destructive mutating tool '{}'",
+                    name
+                );
+            }
+        }
+
+        let manage_lore = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("manage_lore_data"))
+            .expect("manage_lore_data tool");
+        let desc = manage_lore
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(desc.contains("add_entity") && desc.contains("'id'"), "desc: {}", desc);
+        let id_desc = manage_lore
+            .pointer("/inputSchema/properties/id/description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            id_desc.contains("REQUIRED") && id_desc.contains("add_entity"),
+            "missing id requirement docs: {}",
+            id_desc
+        );
+
+        let (err_val, is_err) = client
+            .call_tool(
+                "manage_lore_data",
+                json!({
+                    "action": "add_entity",
+                    "name": "Mafuyu Asahina"
+                }),
+            )
+            .await;
+        assert!(is_err, "add_entity without id must fail: {}", err_val);
+        let msg = err_val
+            .get("_rawText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(msg.contains("'id'"), "unexpected error message: {}", err_val);
+    });
+
+    server.stop();
+}

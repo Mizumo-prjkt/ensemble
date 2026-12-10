@@ -77,7 +77,13 @@ pub struct ReorderChaptersArgs {
 #[tool_router(router = chapters_tool_router, vis = "pub(crate)")]
 impl EnsembleMcpService {
     #[tool(
-        description = "Lists all chapters in the open project with their 0-based index, title, word count, dirty flag, offloaded state, and revision."
+        description = "Lists all chapters in the open project with their 0-based index, title, word count, dirty flag, offloaded state, and revision.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_chapters(&self) -> CallToolResult {
         if let Err(err) = check_read(self, "list_chapters") {
@@ -116,7 +122,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Reads the full HTML content, title, word count, and revision hash of a specific chapter by its 0-based index."
+        description = "Reads the full HTML content, title, word count, and revision hash of a specific chapter by its 0-based index.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_chapter(&self, Parameters(args): Parameters<GetChapterArgs>) -> CallToolResult {
         if let Err(err) = check_read(self, "get_chapter") {
@@ -150,7 +162,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Updates the HTML body and optional title of a specific chapter. Automatically sanitizes HTML for AO3 compliance unless sanitize=false."
+        description = "Updates the HTML body and optional title of a specific chapter. Automatically sanitizes HTML for AO3 compliance unless sanitize=false.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn update_chapter_html(
         &self,
@@ -291,7 +309,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Adds a new chapter to the project with a title and optional initial HTML content."
+        description = "Adds a new chapter to the project with a title and optional initial HTML content.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn add_chapter(
         &self,
@@ -401,7 +425,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Deletes a chapter at the specified 0-based index (at least 1 chapter must remain in the project)."
+        description = "Deletes a chapter at the specified 0-based index (at least 1 chapter must remain in the project).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn delete_chapter(
         &self,
@@ -530,7 +560,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Reorders chapters either by providing fromIndex and toIndex or a full 0-based permutation order array."
+        description = "Reorders chapters either by providing fromIndex and toIndex or a full 0-based permutation order array.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn reorder_chapters(
         &self,

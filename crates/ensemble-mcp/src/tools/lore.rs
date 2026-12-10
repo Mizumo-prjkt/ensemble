@@ -98,43 +98,78 @@ pub struct GetLoreDataArgs {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ManageLoreDataArgs {
-    /// Action ('add_entity', 'update_entity', 'remove_entity', 'add_history', 'update_history', 'remove_history', 'add_conflict', 'update_conflict', 'resolve_conflict', 'add_plan', 'update_plan', 'remove_plan', 'add_reference', 'update_reference', 'remove_reference', 'remove_graph').
+    /// Action to perform: 'add_entity', 'update_entity', 'remove_entity', 'add_history', 'update_history', 'remove_history', 'add_conflict', 'update_conflict', 'resolve_conflict', 'add_plan', 'update_plan', 'remove_plan', 'add_reference', 'update_reference', 'remove_reference', or 'remove_graph'.
     pub action: String,
+    /// Record ID. REQUIRED for 'add_entity', 'update_entity', 'remove_entity', 'remove_history', 'remove_plan', and 'remove_reference'. Optional for 'add_history', 'update_history', 'add_conflict', 'update_conflict', 'add_plan', 'update_plan', 'add_reference', and 'update_reference' (a UUID is generated when omitted). Also accepted as fallback for 'conflictId' in 'resolve_conflict' or graph name in 'remove_graph'.
     pub id: Option<String>,
+    /// Display name for entities ('add_entity', 'update_entity') or target graph name for 'remove_graph'.
     pub name: Option<String>,
+    /// Named lore graph identifier for 'remove_graph' (fallback when 'name' is omitted).
     pub graph_name: Option<String>,
+    /// Entity category (e.g. 'character', 'location', 'faction', 'item', 'concept') or fallback loreThread for plans.
     pub category: Option<String>,
+    /// Detailed description for entities, conflicts, or plans, or fallback summary/notes for history and references.
     pub description: Option<String>,
+    /// Event summary (required for 'add_history' and 'update_history' unless 'description' is provided).
     pub summary: Option<String>,
+    /// Narrative impact notes for 'add_history' and 'update_history'.
     pub impact: Option<String>,
+    /// Source name or URL for 'add_reference' and 'update_reference'.
     pub source: Option<String>,
+    /// Citation text or chapter/episode reference for 'add_reference' and 'update_reference'.
     pub citation: Option<String>,
+    /// How the reference applies to this story for 'add_reference' and 'update_reference'.
     pub applicability: Option<String>,
+    /// Additional notes for plans or references.
     pub notes: Option<String>,
+    /// Story arc or lore thread name for 'add_plan' and 'update_plan'.
     pub lore_thread: Option<String>,
+    /// Alias for 'loreThread' on plans.
     pub thread: Option<String>,
+    /// Tag list for 'add_entity' and 'update_entity'.
     pub tags: Option<Vec<String>>,
+    /// Title for history events, conflicts, plans, or references.
     pub title: Option<String>,
+    /// In-universe era or date label for 'add_history' and 'update_history'.
     pub era_or_date: Option<String>,
+    /// 0-based story chapter index for 'add_history' and 'update_history' (default: -1).
     pub story_chapter: Option<i32>,
+    /// Alias for 'storyChapter' (history) or 'targetChapter' (plans).
     pub chapter_index: Option<i32>,
+    /// Alias for 'storyChapter' (history) or 'targetChapter' (plans).
     pub chapter: Option<i32>,
+    /// Conflict severity (e.g. 'low', 'medium', 'high') for 'add_conflict' and 'update_conflict'.
     pub severity: Option<String>,
+    /// Status string for conflicts or plans.
     pub status: Option<String>,
+    /// First conflicting 0-based chapter index for 'add_conflict' and 'update_conflict'.
     pub chapter_a: Option<i32>,
+    /// Second conflicting 0-based chapter index for 'add_conflict' and 'update_conflict'.
     pub chapter_b: Option<i32>,
+    /// Target conflict ID (required for 'resolve_conflict' unless 'id' is provided).
     pub conflict_id: Option<String>,
+    /// Resolution explanation (required for 'resolve_conflict').
     pub resolution: Option<String>,
+    /// Authoritative canon ruling note for 'resolve_conflict'.
     pub canon_ruling: Option<String>,
+    /// Target 0-based chapter index for 'add_plan' and 'update_plan'.
     pub target_chapter: Option<i32>,
+    /// Follow-up items needed for 'add_plan' and 'update_plan'.
     pub needed_follow_ups: Option<Vec<String>>,
+    /// Optional AI model identifier.
     pub model: Option<String>,
 }
 
 #[tool_router(router = lore_tool_router, vis = "pub(crate)")]
 impl EnsembleMcpService {
     #[tool(
-        description = "Retrieves the story lore and narrative graph in .grph DSL syntax and structured JSON."
+        description = "Retrieves the story lore and narrative graph in .grph DSL syntax and structured JSON.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_lore_graph(&self, Parameters(args): Parameters<GetLoreGraphArgs>) -> CallToolResult {
         if let Err(err) = check_read(self, "get_lore_graph") {
@@ -174,7 +209,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Replaces or updates the .grph narrative graph DSL after validating syntax and references."
+        description = "Replaces or updates the .grph narrative graph DSL after validating syntax and references.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn update_lore_graph(
         &self,
@@ -269,7 +310,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Adds or updates a node in the story's visual lore graph.")]
+    #[tool(
+        description = "Adds or updates a node in the story's visual lore graph.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn add_lore_node(
         &self,
         Parameters(args): Parameters<AddLoreNodeArgs>,
@@ -412,7 +461,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Creates or updates a relationship connector between two lore nodes.")]
+    #[tool(
+        description = "Creates or updates a relationship connector between two lore nodes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn connect_lore_nodes(
         &self,
         Parameters(args): Parameters<ConnectLoreNodesArgs>,
@@ -520,7 +577,15 @@ impl EnsembleMcpService {
         }))
     }
 
-    #[tool(description = "Moves a node on the story's visual lore graph to new (x, y) coordinates.")]
+    #[tool(
+        description = "Moves a node on the story's visual lore graph to new (x, y) coordinates.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn move_lore_node(
         &self,
         Parameters(args): Parameters<MoveLoreNodeArgs>,
@@ -608,7 +673,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Retrieves structured story lore (entities, history, conflicts, resolved conflicts, plans, references)."
+        description = "Retrieves structured story lore (entities, history, conflicts, resolved conflicts, plans, references).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_lore_data(&self, Parameters(args): Parameters<GetLoreDataArgs>) -> CallToolResult {
         if let Err(err) = check_read(self, "get_lore_data") {
@@ -777,7 +848,13 @@ impl EnsembleMcpService {
     }
 
     #[tool(
-        description = "Performs CRUD actions on lore entities, history events, conflicts, plans, references, and named graphs."
+        description = "Performs CRUD actions on lore entities, history events, conflicts, plans, references, and named graphs. Required params by action: add_entity/update_entity require 'id'; remove_entity/remove_history/remove_plan/remove_reference require 'id'; add_history/update_history require 'summary' (or 'description', 'id' optional); add_conflict/update_conflict/add_plan/update_plan/add_reference/update_reference generate a UUID if 'id' is omitted; resolve_conflict requires 'conflictId' (or 'id') and 'resolution'; remove_graph requires 'name', 'graphName', or 'id'.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn manage_lore_data(
         &self,
@@ -787,6 +864,70 @@ impl EnsembleMcpService {
         let action = args.action.trim().to_string();
         if action.is_empty() {
             return err_text("Missing required 'action' parameter.");
+        }
+
+        // Validate action name and required parameters before prompting for write approval.
+        match action.as_str() {
+            "add_entity" | "update_entity" => {
+                if args.id.as_deref().unwrap_or("").trim().is_empty() {
+                    return err_text(format!(
+                        "Missing required 'id' parameter for '{}' (e.g. a slug like 'main_protagonist').",
+                        action
+                    ));
+                }
+            }
+            "remove_entity" | "remove_history" | "remove_plan" | "remove_reference" => {
+                if args.id.as_deref().unwrap_or("").trim().is_empty() {
+                    return err_text(format!(
+                        "Missing required 'id' parameter for '{}'.",
+                        action
+                    ));
+                }
+            }
+            "add_history" | "update_history" => {
+                let has_summary = args
+                    .summary
+                    .as_deref()
+                    .or(args.description.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_summary {
+                    return err_text(
+                        "Missing required 'summary' (or 'description') parameter for history event.",
+                    );
+                }
+            }
+            "resolve_conflict" => {
+                let has_id = args
+                    .conflict_id
+                    .as_deref()
+                    .or(args.id.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_res = args
+                    .resolution
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_id || !has_res {
+                    return err_text("Missing required 'conflictId' (or 'id') or 'resolution' parameter.");
+                }
+            }
+            "remove_graph" => {
+                let has_name = args
+                    .name
+                    .as_deref()
+                    .or(args.graph_name.as_deref())
+                    .or(args.id.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_name {
+                    return err_text(
+                        "Missing required graph name ('name', 'graphName', or 'id') for remove_graph.",
+                    );
+                }
+            }
+            "add_conflict" | "update_conflict" | "add_plan" | "update_plan" | "add_reference"
+            | "update_reference" => {}
+            other => {
+                return err_text(format!("Unknown lore management action '{}'.", other));
+            }
         }
 
         let is_destructive = matches!(
