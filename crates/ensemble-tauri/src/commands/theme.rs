@@ -1,9 +1,15 @@
+use crate::commands::mcp::{
+    mcp_mode_to_theme, sync_mcp_runtime_from_settings, theme_mode_to_mcp,
+};
 use crate::error::{AppError, AppResult};
+use crate::state::AppState;
 use ensemble_core::{AppPaths, RgbColor};
+use ensemble_mcp::McpAccessMode;
 use ensemble_theme::{AppSettings, AppTheme, SkinFlavor, ThemeManager};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +50,18 @@ pub struct AppSettingsDto {
     pub allow_mcp_access: bool,
     pub allow_api_access: bool,
     pub local_llms_mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_warning_acknowledged: bool,
+    #[serde(default)]
+    pub mcp_access_mode: McpAccessMode,
+    #[serde(default)]
+    pub mcp_allow_disk_reload: bool,
+    #[serde(default)]
+    pub mcp_require_chapter_revision: bool,
+    #[serde(default)]
+    pub mcp_http_enabled: bool,
     pub prose_font: String,
     pub code_font: String,
     pub prose_font_size: u32,
@@ -459,6 +477,12 @@ fn build_theme_state(tm: &ThemeManager) -> ThemeStateDto {
             allow_mcp_access: s.allow_mcp_access,
             allow_api_access: s.allow_api_access,
             local_llms_mcp_enabled: s.local_llms_mcp_enabled,
+            mcp_enabled: s.mcp_enabled,
+            mcp_warning_acknowledged: s.mcp_warning_acknowledged,
+            mcp_access_mode: theme_mode_to_mcp(s.mcp_access_mode),
+            mcp_allow_disk_reload: s.mcp_allow_disk_reload,
+            mcp_require_chapter_revision: s.mcp_require_chapter_revision,
+            mcp_http_enabled: s.mcp_http_enabled,
             prose_font: prefs.prose_font,
             code_font: prefs.code_font,
             prose_font_size: prefs.prose_font_size,
@@ -492,7 +516,11 @@ pub fn set_skin_flavor(flavor: String) -> AppResult<ThemeStateDto> {
 }
 
 #[tauri::command]
-pub fn update_app_settings(settings: AppSettingsDto) -> AppResult<ThemeStateDto> {
+pub fn update_app_settings(
+    settings: AppSettingsDto,
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<ThemeStateDto> {
     let parsed_theme = parse_app_theme(&settings.theme)?;
     let parsed_flavor = parse_skin_flavor(&settings.skin_flavor)?;
 
@@ -518,45 +546,71 @@ pub fn update_app_settings(settings: AppSettingsDto) -> AppResult<ThemeStateDto>
     };
     prefs.save()?;
 
-    let mut tm = ThemeManager::instance();
-    tm.set_theme(parsed_theme);
-    tm.set_skin_flavor(parsed_flavor);
-    tm.update_settings(|s| {
-        s.gpu_acceleration = settings.gpu_acceleration;
-        s.auto_format_html = settings.auto_format_html;
-        s.hover_element_info = settings.hover_element_info;
-        s.highlight_errors = settings.highlight_errors;
-        s.hover_error_details = settings.hover_error_details;
-        s.mimic_ao3_body = settings.mimic_ao3_body;
-        s.allow_mcp_access = settings.allow_mcp_access;
-        s.allow_api_access = settings.allow_api_access;
-        s.local_llms_mcp_enabled = settings.local_llms_mcp_enabled;
-    });
+    let (theme_state, updated_settings) = {
+        let mut tm = ThemeManager::instance();
+        tm.set_theme(parsed_theme);
+        tm.set_skin_flavor(parsed_flavor);
+        tm.update_settings(|s| {
+            s.gpu_acceleration = settings.gpu_acceleration;
+            s.auto_format_html = settings.auto_format_html;
+            s.hover_element_info = settings.hover_element_info;
+            s.highlight_errors = settings.highlight_errors;
+            s.hover_error_details = settings.hover_error_details;
+            s.mimic_ao3_body = settings.mimic_ao3_body;
+            s.allow_mcp_access = settings.allow_mcp_access;
+            s.allow_api_access = settings.allow_api_access;
+            s.local_llms_mcp_enabled = settings.local_llms_mcp_enabled;
+            s.mcp_enabled = settings.allow_mcp_access;
+            s.mcp_warning_acknowledged =
+                s.mcp_warning_acknowledged || settings.mcp_warning_acknowledged;
+            s.mcp_access_mode = mcp_mode_to_theme(settings.mcp_access_mode);
+            s.mcp_allow_disk_reload = settings.mcp_allow_disk_reload;
+            s.mcp_require_chapter_revision = settings.mcp_require_chapter_revision;
+            s.mcp_http_enabled = settings.mcp_http_enabled;
+        });
 
-    Ok(build_theme_state(&tm))
+        (build_theme_state(&tm), tm.settings().clone())
+    };
+
+    sync_mcp_runtime_from_settings(&state, &app_handle, &updated_settings);
+    Ok(theme_state)
 }
 
 #[tauri::command]
-pub fn reset_app_settings() -> AppResult<ThemeStateDto> {
+pub fn reset_app_settings(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<ThemeStateDto> {
     UiPreferences::default().save()?;
 
     let defaults = AppSettings::default();
-    let mut tm = ThemeManager::instance();
-    tm.set_theme(AppTheme::Ao3Reversi);
-    tm.set_skin_flavor(SkinFlavor::StandardEnsemble);
-    tm.update_settings(|s| {
-        s.gpu_acceleration = defaults.gpu_acceleration;
-        s.auto_format_html = defaults.auto_format_html;
-        s.hover_element_info = defaults.hover_element_info;
-        s.highlight_errors = defaults.highlight_errors;
-        s.hover_error_details = defaults.hover_error_details;
-        s.mimic_ao3_body = defaults.mimic_ao3_body;
-        s.allow_mcp_access = defaults.allow_mcp_access;
-        s.allow_api_access = defaults.allow_api_access;
-        s.local_llms_mcp_enabled = defaults.local_llms_mcp_enabled;
-    });
+    let (theme_state, updated_settings) = {
+        let mut tm = ThemeManager::instance();
+        tm.set_theme(AppTheme::Ao3Reversi);
+        tm.set_skin_flavor(SkinFlavor::StandardEnsemble);
+        tm.update_settings(|s| {
+            s.gpu_acceleration = defaults.gpu_acceleration;
+            s.auto_format_html = defaults.auto_format_html;
+            s.hover_element_info = defaults.hover_element_info;
+            s.highlight_errors = defaults.highlight_errors;
+            s.hover_error_details = defaults.hover_error_details;
+            s.mimic_ao3_body = defaults.mimic_ao3_body;
+            s.allow_mcp_access = defaults.allow_mcp_access;
+            s.allow_api_access = defaults.allow_api_access;
+            s.local_llms_mcp_enabled = defaults.local_llms_mcp_enabled;
+            s.mcp_enabled = defaults.mcp_enabled;
+            // Preserve prior acknowledgment so the first-enable warning never repeats.
+            s.mcp_access_mode = defaults.mcp_access_mode;
+            s.mcp_allow_disk_reload = defaults.mcp_allow_disk_reload;
+            s.mcp_require_chapter_revision = defaults.mcp_require_chapter_revision;
+            s.mcp_http_enabled = defaults.mcp_http_enabled;
+        });
 
-    Ok(build_theme_state(&tm))
+        (build_theme_state(&tm), tm.settings().clone())
+    };
+
+    sync_mcp_runtime_from_settings(&state, &app_handle, &updated_settings);
+    Ok(theme_state)
 }
 
 #[tauri::command]

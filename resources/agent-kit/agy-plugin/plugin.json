@@ -1,0 +1,12 @@
+{
+  "name": "ensemble-studio",
+  "displayName": "Ensemble AO3 Studio (Coming Soon)",
+  "version": "0.1.0-preview",
+  "description": "Coming Soon: Connect Antigravity directly to your local Ensemble AO3 creative writing studio with canon research, craft skills, and MCP integration.",
+  "author": "Ensemble Contributors",
+  "suggestedPrompts": [
+    "Summarize my open Ensemble project, active chapter, and any HTML/CSS lint problems.",
+    "Verify canon facts for a crossover character and log [Verified Canon] vs [AU / Twist Divergence] notes in Lore.",
+    "Review Chapter 1's voice and pacing before drafting the next scene in #workskin-compliant AO3 HTML."
+  ]
+}

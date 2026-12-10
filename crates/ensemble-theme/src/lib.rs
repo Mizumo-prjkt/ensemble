@@ -24,6 +24,15 @@ pub enum SkinFlavor {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpAccessMode {
+    #[default]
+    AskBeforeWrite,
+    AlwaysAllow,
+    ReadOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: String,
@@ -37,6 +46,18 @@ pub struct AppSettings {
     pub allow_mcp_access: bool,
     pub allow_api_access: bool,
     pub local_llms_mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_warning_acknowledged: bool,
+    #[serde(default)]
+    pub mcp_access_mode: McpAccessMode,
+    #[serde(default)]
+    pub mcp_allow_disk_reload: bool,
+    #[serde(default)]
+    pub mcp_require_chapter_revision: bool,
+    #[serde(default)]
+    pub mcp_http_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -50,9 +71,15 @@ impl Default for AppSettings {
             highlight_errors: true,
             hover_error_details: true,
             mimic_ao3_body: true,
-            allow_mcp_access: true,
+            allow_mcp_access: false,
             allow_api_access: false,
             local_llms_mcp_enabled: false,
+            mcp_enabled: false,
+            mcp_warning_acknowledged: false,
+            mcp_access_mode: McpAccessMode::AskBeforeWrite,
+            mcp_allow_disk_reload: false,
+            mcp_require_chapter_revision: false,
+            mcp_http_enabled: false,
         }
     }
 }

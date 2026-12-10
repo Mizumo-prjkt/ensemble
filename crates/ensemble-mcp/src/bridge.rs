@@ -1,36 +1,52 @@
-use crate::server::{McpServer, DEFAULT_MCP_PORT};
+use crate::server::McpServer;
 use crate::tools::get_mcp_all_tool_definitions;
-use futures_util::{SinkExt, StreamExt};
+use crate::transport::ipc::{connect_ipc, default_ipc_path, IpcStream};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::time::{timeout, Duration};
 
 pub struct McpBridge;
 
 impl McpBridge {
-    pub fn resolve_server_url() -> String {
+    pub fn resolve_ipc_path() -> String {
         let info = McpServer::read_discovery_file();
-        if let Some(url) = info.get("url").and_then(|v| v.as_str()) {
-            if !url.trim().is_empty() {
-                return url.trim().to_string();
+        if let Some(ipc_path) = info.get("ipcPath").and_then(|v| v.as_str()) {
+            let trimmed = ipc_path.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
-        let port = info
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .filter(|&p| p > 0 && p <= 65535)
-            .map(|p| p as u16)
-            .unwrap_or(DEFAULT_MCP_PORT);
-        format!("ws://127.0.0.1:{}", port)
+        default_ipc_path()
+    }
+
+    pub fn resolve_server_url() -> String {
+        let info = McpServer::read_discovery_file();
+        if info
+            .get("httpEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if let Some(url) = info.get("url").and_then(|v| v.as_str()) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn run_status_check() -> i32 {
         let disc_path = McpServer::discovery_file_path();
         let disc_exists = Path::new(&disc_path).exists();
         let info = McpServer::read_discovery_file();
-        let ws_url = Self::resolve_server_url();
+        let ipc_path = Self::resolve_ipc_path();
+        let http_enabled = info
+            .get("httpEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let http_url = Self::resolve_server_url();
 
         println!("=== Ensemble MCP Diagnostic Status ===");
         println!("Discovery File : {}", disc_path);
@@ -44,184 +60,285 @@ impl McpBridge {
                 info.get("pid").and_then(|v| v.as_u64()).unwrap_or(0)
             );
             println!(
-                "Recorded Port  : {}",
-                info.get("port").and_then(|v| v.as_u64()).unwrap_or(0)
-            );
-            println!(
-                "Recorded URL   : {}",
-                info.get("url").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            println!(
                 "Started At     : {}",
                 info.get("startedAt").and_then(|v| v.as_str()).unwrap_or("")
             );
         }
-        println!("Target WS URL  : {}", ws_url);
+        println!("Target IPC     : {}", ipc_path);
+        println!(
+            "Streamable HTTP: {}",
+            if http_enabled { "ENABLED" } else { "DISABLED" }
+        );
+        if http_enabled && !http_url.is_empty() {
+            println!("HTTP Endpoint  : {}", http_url);
+        }
 
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(rt) => rt,
+            Ok(r) => r,
             Err(e) => {
-                println!("Status         : ERROR (Failed to initialize async runtime: {})", e);
+                println!("Runtime Error  : {}", e);
                 return 1;
             }
         };
 
-        rt.block_on(async move {
-            let connect_fut = tokio_tungstenite::connect_async(&ws_url);
-            match tokio::time::timeout(Duration::from_millis(3000), connect_fut).await {
-                Ok(Ok((mut ws, _))) => {
-                    let ping = json!({
-                        "jsonrpc": "2.0",
-                        "id": "diag-ping-1",
-                        "method": "ping"
-                    });
-                    if ws
-                        .send(Message::Text(ping.to_string()))
-                        .await
-                        .is_ok()
-                    {
-                        if let Ok(Some(Ok(Message::Text(reply)))) =
-                            tokio::time::timeout(Duration::from_millis(2000), ws.next()).await
-                        {
-                            println!("WebSocket Ping : PASS ({})", reply.trim());
-                            println!("Overall Status : HEALTHY (Ensemble MCP Server is online and responsive)");
-                            let _ = ws.close(None).await;
-                            return 0;
-                        }
-                    }
-                    println!("WebSocket Ping : TIMEOUT");
-                    1
-                }
-                Ok(Err(e)) => {
-                    println!("WebSocket Conn : FAIL ({})", e);
-                    println!("Overall Status : OFFLINE (Start Ensemble and ensure MCP Server is enabled in Settings)");
-                    1
-                }
-                Err(_) => {
-                    println!("WebSocket Conn : TIMEOUT (3000 ms)");
-                    1
+        let probe_result = rt.block_on(Self::probe_ipc_handshake(&ipc_path));
+        match probe_result {
+            Ok(server_name) => {
+                println!("IPC Connection : OK ({})", server_name);
+                0
+            }
+            Err(err) => {
+                println!("IPC Connection : FAILED ({})", err);
+                1
+            }
+        }
+    }
+
+    async fn probe_ipc_handshake(ipc_path: &str) -> Result<String, String> {
+        let stream = timeout(Duration::from_secs(2), connect_ipc(ipc_path))
+            .await
+            .map_err(|_| "IPC connection timed out".to_string())?
+            .map_err(|e| format!("IPC unavailable: {}", e))?;
+
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut lines = BufReader::new(read_half).lines();
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "ensemble-mcp-status",
+                    "version": "1.3.0"
                 }
             }
-        })
+        });
+        let init_line = format!("{}\n", init_req);
+        write_half
+            .write_all(init_line.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing initialize: {}", e))?;
+        write_half
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing initialize: {}", e))?;
+
+        let init_resp = timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .map_err(|_| "Timed out waiting for initialize response".to_string())?
+            .map_err(|e| format!("Failed reading initialize response: {}", e))?
+            .ok_or_else(|| "IPC closed before initialize response".to_string())?;
+
+        let parsed: Value = serde_json::from_str(&init_resp)
+            .map_err(|e| format!("Invalid initialize JSON: {}", e))?;
+        let server_name = parsed
+            .pointer("/result/serverInfo/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ensemble-ao3-typewriter")
+            .to_string();
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        write_half
+            .write_all(format!("{}\n", notif).as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing initialized notification: {}", e))?;
+        write_half
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing initialized notification: {}", e))?;
+
+        let ping_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        });
+        write_half
+            .write_all(format!("{}\n", ping_req).as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing ping: {}", e))?;
+        write_half
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing ping: {}", e))?;
+
+        let ping_resp = timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .map_err(|_| "Timed out waiting for ping response".to_string())?
+            .map_err(|e| format!("Failed reading ping response: {}", e))?
+            .ok_or_else(|| "IPC closed before ping response".to_string())?;
+
+        let ping_json: Value =
+            serde_json::from_str(&ping_resp).map_err(|e| format!("Invalid ping JSON: {}", e))?;
+        if ping_json.get("error").is_some() {
+            return Err(format!("Ping returned error: {}", ping_json));
+        }
+
+        Ok(server_name)
     }
 
     pub fn run_bridge() -> i32 {
-        let rt = match tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
         {
-            Ok(rt) => rt,
-            Err(_) => return 1,
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[MCP Bridge] Failed to build Tokio runtime: {}", e);
+                return 1;
+            }
         };
 
-        rt.block_on(async move {
-            let stdin = io::stdin();
-            let mut stdout = io::stdout();
-
-            for line_res in stdin.lock().lines() {
-                let line = match line_res {
-                    Ok(l) => l,
-                    Err(_) => break,
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let ws_url = Self::resolve_server_url();
-                let connected = tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    tokio_tungstenite::connect_async(&ws_url),
-                )
-                .await;
-
-                if let Ok(Ok((mut ws, _))) = connected {
-                    if ws
-                        .send(Message::Text(trimmed.to_string()))
-                        .await
-                        .is_ok()
-                    {
-                        // Check if notification (no id)
-                        let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Null);
-                        let is_notification = parsed.get("id").is_none()
-                            && parsed
-                                .get("method")
-                                .and_then(|m| m.as_str())
-                                .map(|m| {
-                                    m == "notifications/initialized"
-                                        || m == "initialized"
-                                        || m.starts_with("notifications/")
-                                })
-                                .unwrap_or(false);
-
-                        if !is_notification {
-                            if let Ok(Some(Ok(Message::Text(resp)))) =
-                                tokio::time::timeout(Duration::from_secs(15), ws.next()).await
-                            {
-                                let clean = resp.replace('\n', " ").replace('\r', "");
-                                let _ = writeln!(stdout, "{}", clean.trim());
-                                let _ = stdout.flush();
-                            }
-                        }
-                        let _ = ws.close(None).await;
-                        continue;
-                    }
-                }
-
-                // Offline fallback handling so handshake & tool listing succeed even if GUI is closed
-                if let Some(reply) = Self::handle_offline_message(trimmed) {
-                    let clean = reply.replace('\n', " ").replace('\r', "");
-                    let _ = writeln!(stdout, "{}", clean.trim());
-                    let _ = stdout.flush();
-                }
-            }
-
-            0
-        })
+        rt.block_on(Self::run_bridge_async())
     }
 
-    pub fn handle_offline_message(raw_line: &str) -> Option<String> {
-        let req: Value = match serde_json::from_str(raw_line) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        if method == "notifications/initialized"
-            || method == "initialized"
-            || method.starts_with("notifications/")
-        {
-            return None;
-        }
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    async fn run_bridge_async() -> i32 {
+        let stdin = tokio::io::stdin();
+        let mut stdin_lines = BufReader::new(stdin).lines();
+        let mut stdout = tokio::io::stdout();
 
-        let resp = match method {
-            "initialize" => {
-                let ver = params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("2024-11-05");
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": ver,
-                        "capabilities": {
-                            "tools": { "listChanged": false },
-                            "resources": { "subscribe": false, "listChanged": false },
-                            "prompts": { "listChanged": false }
-                        },
-                        "serverInfo": {
-                            "name": "ensemble-ao3-typewriter",
-                            "version": env!("CARGO_PKG_VERSION")
+        let initial_ipc = Self::resolve_ipc_path();
+        if let Ok(stream) = connect_ipc(&initial_ipc).await {
+            return Self::pump_persistent_ipc(&mut stdin_lines, &mut stdout, stream, None).await;
+        }
+
+        // Offline loop: keep answering basic discovery requests locally, and switch to
+        // a persistent IPC session the moment Ensemble becomes reachable.
+        loop {
+            let line = match stdin_lines.next_line().await {
+                Ok(Some(l)) => l,
+                Ok(None) => return 0,
+                Err(e) => {
+                    eprintln!("[MCP Bridge] stdin read error: {}", e);
+                    return 1;
+                }
+            };
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let ipc_path = Self::resolve_ipc_path();
+            if let Ok(stream) = connect_ipc(&ipc_path).await {
+                return Self::pump_persistent_ipc(
+                    &mut stdin_lines,
+                    &mut stdout,
+                    stream,
+                    Some(trimmed.to_string()),
+                )
+                .await;
+            }
+
+            if let Some(resp) = Self::handle_offline_message(trimmed) {
+                let out = format!("{}\n", resp);
+                if stdout.write_all(out.as_bytes()).await.is_err() || stdout.flush().await.is_err()
+                {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    async fn pump_persistent_ipc(
+        stdin_lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+        stdout: &mut tokio::io::Stdout,
+        stream: IpcStream,
+        first_line: Option<String>,
+    ) -> i32 {
+        let (ipc_read, mut ipc_write) = tokio::io::split(stream);
+        let mut ipc_lines = BufReader::new(ipc_read).lines();
+
+        if let Some(line) = first_line {
+            let payload = format!("{}\n", line);
+            if ipc_write.write_all(payload.as_bytes()).await.is_err()
+                || ipc_write.flush().await.is_err()
+            {
+                return 1;
+            }
+        }
+
+        loop {
+            tokio::select! {
+                stdin_res = stdin_lines.next_line() => {
+                    match stdin_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let payload = format!("{}\n", trimmed);
+                            if ipc_write.write_all(payload.as_bytes()).await.is_err()
+                                || ipc_write.flush().await.is_err()
+                            {
+                                return 1;
+                            }
+                        }
+                        Ok(None) => return 0,
+                        Err(e) => {
+                            eprintln!("[MCP Bridge] stdin error: {}", e);
+                            return 1;
                         }
                     }
-                })
+                }
+                ipc_res = ipc_lines.next_line() => {
+                    match ipc_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let payload = format!("{}\n", trimmed);
+                            if stdout.write_all(payload.as_bytes()).await.is_err()
+                                || stdout.flush().await.is_err()
+                            {
+                                return 1;
+                            }
+                        }
+                        Ok(None) => return 0,
+                        Err(e) => {
+                            eprintln!("[MCP Bridge] IPC read error: {}", e);
+                            return 1;
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn handle_offline_message(raw_json: &str) -> Option<String> {
+        let req: Value = serde_json::from_str(raw_json).ok()?;
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let id = req.get("id").cloned();
+
+        id.as_ref()?;
+
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {}
+                    },
+                    "serverInfo": {
+                        "name": "ensemble-ao3-typewriter",
+                        "version": "1.3.0"
+                    }
+                }
+            }),
+            "notifications/initialized" => return None,
             "ping" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -237,36 +354,20 @@ impl McpBridge {
             "resources/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "resources": [] }
-            }),
-            "prompts/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "prompts": [] }
-            }),
-            "tools/call" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
                 "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Ensemble GUI is not currently running or its MCP WebSocket server is disabled. Please launch Ensemble and ensure MCP Server is enabled in Settings -> MCP Server."
-                        }
-                    ],
-                    "isError": true
+                    "resources": []
                 }
             }),
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {
-                    "code": -32000,
-                    "message": "Ensemble GUI is not currently running."
+                    "code": -32001,
+                    "message": "Ensemble is not running or MCP access is disabled. Launch Ensemble and enable MCP access to use live tools."
                 }
             }),
         };
 
-        serde_json::to_string(&resp).ok()
+        Some(resp.to_string())
     }
 }

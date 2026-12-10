@@ -1,778 +1,1072 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ensemble_core::lore_graph::GRPH_MAGIC_BYTES;
+use ensemble_core::chapter::Chapter;
+use ensemble_core::project::Ao3Project;
 use ensemble_core::serializer::ProjectSerializer;
+use ensemble_mcp::transport::ipc::connect_ipc;
 use ensemble_mcp::{
-    sort_and_deduplicate_events, AgentActivityType, McpAgentInstaller, McpHandler, McpServer,
+    ApprovalDecision, McpAccessMode, McpAgentInstaller, McpHandler, McpSecurityConfig, McpServer,
+    PendingApprovalRequest, BUNDLED_SKILLS, TEN_MINUTE_GRANT_DURATION,
 };
-use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, ReadHalf, WriteHalf};
+use tokio::sync::mpsc;
 
 static TEST_SERIAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-fn send_ws_request(url: &str, request: Value) -> Value {
+struct EnvVarGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvVarGuard {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::new();
+        for (k, v) in vars {
+            saved.push((*k, std::env::var(k).ok()));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (k, orig) in self.saved.drain(..).rev() {
+            if let Some(val) = orig {
+                std::env::set_var(k, val);
+            } else {
+                std::env::remove_var(k);
+            }
+        }
+    }
+}
+
+struct TestEnv {
+    _temp: TempDir,
+    _env_guard: EnvVarGuard,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let temp = TempDir::new().expect("tempdir");
+        let cfg = temp.path().join("config");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&cfg).expect("cfg dir");
+        fs::create_dir_all(&home).expect("home dir");
+        let ipc_path = temp.path().join("mcp.sock");
+
+        let ipc_str = ipc_path.to_string_lossy().to_string();
+        let cfg_str = cfg.to_string_lossy().to_string();
+        let home_str = home.to_string_lossy().to_string();
+
+        let env_guard = EnvVarGuard::set(&[
+            ("ENSEMBLE_MCP_CONFIG_DIR", &cfg_str),
+            ("ENSEMBLE_MCP_IPC_PATH", &ipc_str),
+            ("HOME", &home_str),
+        ]);
+
+        Self {
+            _temp: temp,
+            _env_guard: env_guard,
+        }
+    }
+
+    fn home_dir(&self) -> std::path::PathBuf {
+        self._temp.path().join("home")
+    }
+}
+
+struct IpcTestClient {
+    reader: tokio::io::Lines<BufReader<ReadHalf<ensemble_mcp::transport::ipc::IpcStream>>>,
+    writer: BufWriter<WriteHalf<ensemble_mcp::transport::ipc::IpcStream>>,
+    next_id: i64,
+}
+
+impl IpcTestClient {
+    async fn connect(ipc_path: &str, client_name: &str, client_version: &str) -> Self {
+        let stream = tokio::time::timeout(Duration::from_secs(3), connect_ipc(ipc_path))
+            .await
+            .expect("ipc connect timeout")
+            .expect("ipc connect");
+        let (r, w) = tokio::io::split(stream);
+        let mut client = Self {
+            reader: BufReader::new(r).lines(),
+            writer: BufWriter::new(w),
+            next_id: 1,
+        };
+
+        let init_resp = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": client_name,
+                        "version": client_version
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            init_resp.get("result").is_some(),
+            "initialize failed: {}",
+            init_resp
+        );
+
+        client
+            .notify("notifications/initialized", json!({}))
+            .await;
+        client
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        self.writer
+            .write_all(format!("{}\n", payload).as_bytes())
+            .await
+            .expect("write notify");
+        self.writer.flush().await.expect("flush notify");
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        self.writer
+            .write_all(format!("{}\n", payload).as_bytes())
+            .await
+            .expect("write req");
+        self.writer.flush().await.expect("flush req");
+
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), self.reader.next_line())
+                .await
+                .expect("ipc read timeout")
+                .expect("ipc read io")
+                .expect("ipc unexpected eof");
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: Value = serde_json::from_str(&line).expect("valid json-rpc");
+            if parsed.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                return parsed;
+            }
+        }
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> (Value, bool) {
+        let resp = self
+            .request(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments
+                }),
+            )
+            .await;
+
+        if let Some(err) = resp.get("error") {
+            return (err.clone(), true);
+        }
+
+        let result = resp.get("result").cloned().unwrap_or_else(|| json!({}));
+        let is_err = result
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let text = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let parsed_data =
+            serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!({ "_rawText": text }));
+        (parsed_data, is_err)
+    }
+
+    async fn read_resource(&mut self, uri: &str) -> Result<String, Value> {
+        let resp = self.request("resources/read", json!({ "uri": uri })).await;
+        if let Some(err) = resp.get("error") {
+            return Err(err.clone());
+        }
+        let text = resp
+            .pointer("/result/contents/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(text)
+    }
+}
+
+fn make_sample_project_with_two_chapters() -> Ao3Project {
+    let mut proj = Ao3Project::new();
+    proj.title = "Harbor Lights & <Storms>".to_string();
+    proj.author = "Archivist".to_string();
+    proj.chapters[0].title = "Chapter One".to_string();
+    proj.chapters[0].set_html_modified("<p>Active chapter one prose.</p>".to_string());
+
+    let mut ch2 = Chapter::new("Chapter Two".to_string(), 1);
+    ch2.set_html_modified("<p>Original offloaded chapter two prose.</p>".to_string());
+    proj.chapters.push(ch2);
+    proj.active_chapter_index = 0;
+    proj
+}
+
+#[test]
+fn test_server_default_zero_tcp_ports_and_persistent_ipc_lifecycle() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new(&server);
+    handler.open_new_project();
+
+    assert!(!server.is_running());
+    assert!(server.start(0));
+    assert!(server.is_running());
+    assert!(!server.is_http_enabled());
+    assert_eq!(server.actual_port(), 0);
+    assert!(server.url().is_empty());
+
+    let ipc_path = server.ipc_path();
+    assert!(!ipc_path.is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ipc_path).expect("sock stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let disc_mode = fs::metadata(McpServer::discovery_file_path())
+            .expect("disc stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(disc_mode, 0o600);
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime");
+        .expect("rt");
 
-    rt.block_on(async move {
-        let (mut ws, _) = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio_tungstenite::connect_async(url),
-        )
-        .await
-        .expect("connect timeout")
-        .expect("ws connect");
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "ClaudeCode", "2.1.0").await;
+        assert_eq!(handler.connected_client_count(), 1);
 
-        ws.send(Message::Text(request.to_string()))
-            .await
-            .expect("ws send");
+        let tools_resp = client.request("tools/list", json!({})).await;
+        let tool_names: Vec<&str> = tools_resp
+            .pointer("/result/tools")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tool_names.contains(&"get_project_summary"));
+        assert!(tool_names.contains(&"update_chapter_html"));
+        assert!(!tool_names.contains(&"load_project"));
+        assert!(!tool_names.contains(&"save_project"));
 
-        let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
-            .await
-            .expect("recv timeout")
-            .expect("stream item")
-            .expect("ws message");
+        let agents = handler.connected_agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].name, "ClaudeCode");
+        assert_eq!(agents[0].model, "2.1.0");
+        assert_eq!(agents[0].transport, "local-ipc");
 
-        let _ = ws.close(None).await;
-
-        match reply {
-            Message::Text(t) => serde_json::from_str(&t).unwrap_or_else(|_| json!({})),
-            _ => json!({}),
-        }
-    })
-}
-
-fn call_tool(handler: &McpHandler, name: &str, args: Value) -> (Value, bool) {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": name,
-            "arguments": args
-        }
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(handler.connected_client_count(), 0);
     });
-    let raw_resp = handler
-        .handle_message(1, &req.to_string())
-        .expect("tool response");
-    let resp: Value = serde_json::from_str(&raw_resp).expect("valid json-rpc response");
-    let result = resp.get("result").cloned().unwrap_or_else(|| json!({}));
-    let is_err = result
-        .get("isError")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let text = result
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|first| first.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("");
-    let parsed_data = serde_json::from_str::<Value>(text)
-        .unwrap_or_else(|_| json!({ "_rawText": text }));
-    (parsed_data, is_err)
-}
-
-#[test]
-fn test_server_starts_and_stops() {
-    let _guard = TEST_SERIAL_LOCK.lock();
-    let server = McpServer::new();
-    assert!(!server.is_running());
-
-    assert!(server.start(0));
-    assert!(server.is_running());
-    assert!(server.actual_port() > 0);
-    assert!(server.url().starts_with("ws://127.0.0.1:"));
 
     server.stop();
     assert!(!server.is_running());
-    assert_eq!(server.actual_port(), 0);
 }
 
 #[test]
-fn test_server_writes_and_removes_discovery_file() {
+fn test_offloaded_inactive_chapter_read_write_save_and_undo() {
     let _guard = TEST_SERIAL_LOCK.lock();
-    let temp_dir = TempDir::new().unwrap();
-    std::env::set_var("ENSEMBLE_MCP_CONFIG_DIR", temp_dir.path());
+    let env = TestEnv::new();
+    let proj_path = env._temp.path().join("story.ao3proj");
+
+    let mut proj = make_sample_project_with_two_chapters();
+    ProjectSerializer::save(&proj_path, &proj).expect("initial save");
+    proj.mark_all_chapters_saved();
+    proj.offload_inactive_chapters();
+    assert!(proj.chapters[1].unloaded);
+    assert!(proj.chapters[1].html.is_empty());
+
+    let deleted_events: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_clone = Arc::clone(&deleted_events);
 
     let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(proj));
+    handler.on_chapter_deleted(move |idx, ch| {
+        deleted_clone.lock().push((idx, ch.html_for_save()));
+    });
+
     assert!(server.start(0));
+    let ipc_path = server.ipc_path();
 
-    let disc_path = McpServer::discovery_file_path();
-    assert!(Path::new(&disc_path).exists());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
 
-    let info = McpServer::read_discovery_file();
-    assert_eq!(
-        info.get("name").and_then(|v| v.as_str()),
-        Some("ensemble-ao3-typewriter")
-    );
-    assert_eq!(
-        info.get("protocol").and_then(|v| v.as_str()),
-        Some("mcp")
-    );
-    assert_eq!(
-        info.get("transport").and_then(|v| v.as_str()),
-        Some("websocket")
-    );
-    assert_eq!(
-        info.get("port").and_then(|v| v.as_u64()),
-        Some(server.actual_port() as u64)
-    );
-    assert_eq!(
-        info.get("url").and_then(|v| v.as_str()),
-        Some(server.url().as_str())
-    );
-    assert_eq!(
-        info.get("pid").and_then(|v| v.as_u64()),
-        Some(std::process::id() as u64)
-    );
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "TestAgent", "1.0").await;
+
+        let (ch2, is_err) = client
+            .call_tool("get_chapter", json!({ "chapterIndex": 1 }))
+            .await;
+        assert!(!is_err, "get_chapter failed: {}", ch2);
+        assert_eq!(
+            ch2.get("html").and_then(|v| v.as_str()).unwrap_or(""),
+            "<p>Original offloaded chapter two prose.</p>"
+        );
+        let rev = ch2
+            .get("revision")
+            .and_then(|v| v.as_str())
+            .expect("revision")
+            .to_string();
+
+        let (upd, is_err) = client
+            .call_tool(
+                "update_chapter_html",
+                json!({
+                    "chapterIndex": 1,
+                    "html": "<p>Edited offloaded prose via MCP.</p>",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert!(!is_err, "update_chapter_html failed: {}", upd);
+
+        assert!(handler.save_project_file(&proj_path.to_string_lossy()));
+
+        let mut reloaded = Ao3Project::new();
+        let report = ProjectSerializer::load_with_validation(&proj_path, &mut reloaded, None);
+        assert!(report.success);
+        assert_eq!(
+            reloaded.chapters[1].html_for_save(),
+            "<p>Edited offloaded prose via MCP.</p>"
+        );
+
+        let (del_res, del_err) = client
+            .call_tool("delete_chapter", json!({ "chapterIndex": 1 }))
+            .await;
+        assert!(!del_err, "delete_chapter failed: {}", del_res);
+    });
+
+    let recorded = deleted_events.lock();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 1);
+    assert_eq!(recorded[0].1, "<p>Edited offloaded prose via MCP.</p>");
 
     server.stop();
-    assert!(!Path::new(&disc_path).exists());
-    std::env::remove_var("ENSEMBLE_MCP_CONFIG_DIR");
 }
 
 #[test]
-fn test_server_port_fallback() {
+fn test_expected_revision_optional_and_required_flag() {
     let _guard = TEST_SERIAL_LOCK.lock();
-    let server1 = McpServer::new();
-    assert!(server1.start(26350));
-    let port1 = server1.actual_port();
+    let _env = TestEnv::new();
 
-    let server2 = McpServer::new();
-    assert!(server2.start(port1));
-    let port2 = server2.actual_port();
-
-    assert_ne!(port1, port2);
-    assert!(port2 > 0);
-}
-
-#[test]
-fn test_server_loopback_test_when_running_and_stopped() {
-    let _guard = TEST_SERIAL_LOCK.lock();
     let server = McpServer::new();
-    let stopped_res = server.test_loopback();
-    assert!(!stopped_res.success);
-    assert!(!stopped_res.server_running);
-    assert!(!stopped_res.loopback_reachable);
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            require_chapter_revision: false,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(make_sample_project_with_two_chapters()));
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "RevTester", "1.0").await;
+
+        // When flag is OFF, omitting expectedRevision succeeds.
+        let (_, is_err) = client
+            .call_tool(
+                "update_chapter_html",
+                json!({
+                    "chapterIndex": 0,
+                    "html": "<p>First update without revision.</p>"
+                }),
+            )
+            .await;
+        assert!(!is_err);
+
+        // Even when flag is OFF, supplying a stale revision fails.
+        let (stale_res, stale_err) = client
+            .call_tool(
+                "update_chapter_html",
+                json!({
+                    "chapterIndex": 0,
+                    "html": "<p>Should be rejected.</p>",
+                    "expectedRevision": "deadbeef"
+                }),
+            )
+            .await;
+        assert!(stale_err, "expected stale revision error: {}", stale_res);
+
+        // Enable conditional require_chapter_revision flag.
+        handler.update_security_config(McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            require_chapter_revision: true,
+            ..Default::default()
+        });
+
+        let (missing_rev, missing_err) = client
+            .call_tool(
+                "update_chapter_html",
+                json!({
+                    "chapterIndex": 0,
+                    "html": "<p>Missing revision when required.</p>"
+                }),
+            )
+            .await;
+        assert!(missing_err, "expected required revision error: {}", missing_rev);
+
+        let (ch, _) = client
+            .call_tool("get_chapter", json!({ "chapterIndex": 0 }))
+            .await;
+        let fresh_rev = ch["revision"].as_str().expect("rev");
+
+        let (ok_res, ok_err) = client
+            .call_tool(
+                "update_chapter_html",
+                json!({
+                    "chapterIndex": 0,
+                    "html": "<p>Updated with fresh revision.</p>",
+                    "expectedRevision": fresh_rev
+                }),
+            )
+            .await;
+        assert!(!ok_err, "unexpected error: {}", ok_res);
+    });
+
+    server.stop();
+}
+
+#[test]
+fn test_security_modes_kill_switch_and_ask_before_write_grants() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    assert_eq!(TEN_MINUTE_GRANT_DURATION, Duration::from_secs(600));
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: false,
+            access_mode: McpAccessMode::ReadOnly,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(make_sample_project_with_two_chapters()));
+
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<PendingApprovalRequest>();
+    handler.on_approval_requested(move |req| {
+        let _ = req_tx.send(req.clone());
+    });
 
     assert!(server.start(0));
-    let running_res = server.test_loopback();
-    assert!(running_res.success);
-    assert!(running_res.server_running);
-    assert!(running_res.loopback_reachable);
-    assert_eq!(running_res.port, server.actual_port());
-    assert!(running_res.latency_ms >= 0);
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "Claude", "Sonnet-4").await;
+
+        // 1. Kill switch OFF: blocks reads and resources.
+        let (_, read_err) = client.call_tool("get_project_summary", json!({})).await;
+        assert!(read_err);
+        assert!(client.read_resource("ensemble://project/summary").await.is_err());
+
+        // 2. ReadOnly mode: allows reads & resources, blocks writes.
+        handler.update_security_config(McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::ReadOnly,
+            ..Default::default()
+        });
+        let (summary, sum_err) = client.call_tool("get_project_summary", json!({})).await;
+        assert!(!sum_err, "summary failed: {}", summary);
+        assert!(client.read_resource("ensemble://project/summary").await.is_ok());
+        let (_, ro_write_err) = client
+            .call_tool("add_chapter", json!({ "title": "Blocked in RO" }))
+            .await;
+        assert!(ro_write_err);
+
+        // 3. AskBeforeWrite mode: Deny -> AllowOnce -> AllowToolFor10Minutes -> AllowSession.
+        handler.update_security_config(McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AskBeforeWrite,
+            ..Default::default()
+        });
+
+        let (tx_call, rx_call) = tokio::sync::oneshot::channel();
+        let ipc_call = Arc::new(tokio::sync::Mutex::new(client));
+
+        // 3a. Deny
+        let c1 = Arc::clone(&ipc_call);
+        tokio::spawn(async move {
+            let res = c1
+                .lock()
+                .await
+                .call_tool(
+                    "update_chapter_html",
+                    json!({ "chapterIndex": 0, "html": "<p>Denied edit</p>" }),
+                )
+                .await;
+            let _ = tx_call.send(res);
+        });
+
+        let req = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("approval timeout")
+            .expect("req item");
+        assert_eq!(req.agent_name, "Claude");
+        assert_eq!(req.tool_name, "update_chapter_html");
+        assert!(req.raw_params_json.contains("Denied edit"));
+        assert!(handler.resolve_approval(&req.request_id, ApprovalDecision::Deny));
+        let (_, denied_err) = rx_call.await.expect("oneshot");
+        assert!(denied_err);
+
+        // 3b. AllowOnce
+        let (tx_once, rx_once) = tokio::sync::oneshot::channel();
+        let c2 = Arc::clone(&ipc_call);
+        tokio::spawn(async move {
+            let res = c2
+                .lock()
+                .await
+                .call_tool(
+                    "update_chapter_html",
+                    json!({ "chapterIndex": 0, "html": "<p>Once edit</p>" }),
+                )
+                .await;
+            let _ = tx_once.send(res);
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("req");
+        assert!(handler.resolve_approval(&req.request_id, ApprovalDecision::AllowOnce));
+        let (_, once_err) = rx_once.await.expect("oneshot");
+        assert!(!once_err);
+        assert!(handler.active_grants().is_empty());
+
+        // 3c. AllowToolFor10Minutes (fixed 600s, tool-scoped)
+        let (tx_10m, rx_10m) = tokio::sync::oneshot::channel();
+        let c3 = Arc::clone(&ipc_call);
+        tokio::spawn(async move {
+            let res = c3
+                .lock()
+                .await
+                .call_tool(
+                    "update_chapter_html",
+                    json!({ "chapterIndex": 0, "html": "<p>Ten min edit 1</p>" }),
+                )
+                .await;
+            let _ = tx_10m.send(res);
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("req");
+        assert!(handler.resolve_approval(&req.request_id, ApprovalDecision::AllowToolFor10Minutes));
+        let (_, err_10m) = rx_10m.await.expect("oneshot");
+        assert!(!err_10m);
+
+        let grants = handler.active_grants();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].scope_kind, "tool_10m");
+        assert_eq!(grants[0].tool_name.as_deref(), Some("update_chapter_html"));
+        let rem = grants[0].remaining_seconds.expect("ttl");
+        assert!((590..=600).contains(&rem), "remaining={}", rem);
+
+        // Same tool executes immediately without prompting!
+        let (_, err_10m_2) = ipc_call
+            .lock()
+            .await
+            .call_tool(
+                "update_chapter_html",
+                json!({ "chapterIndex": 0, "html": "<p>Ten min edit 2</p>" }),
+            )
+            .await;
+        assert!(!err_10m_2);
+        assert!(req_rx.try_recv().is_err());
+
+        // Different tool (`add_chapter`) STILL prompts, then gets AllowSession.
+        let (tx_sess, rx_sess) = tokio::sync::oneshot::channel();
+        let c4 = Arc::clone(&ipc_call);
+        tokio::spawn(async move {
+            let res = c4
+                .lock()
+                .await
+                .call_tool("add_chapter", json!({ "title": "Added Chapter" }))
+                .await;
+            let _ = tx_sess.send(res);
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("req");
+        assert_eq!(req.tool_name, "add_chapter");
+        assert!(handler.resolve_approval(&req.request_id, ApprovalDecision::AllowSession));
+        let (_, sess_err) = rx_sess.await.expect("oneshot");
+        assert!(!sess_err);
+
+        // Now another tool (`set_workskin_css`) runs without prompting in this session.
+        let (_, css_err) = ipc_call
+            .lock()
+            .await
+            .call_tool("set_workskin_css", json!({ "css": "#workskin .note { color: red; }" }))
+            .await;
+        assert!(!css_err);
+
+        // Revoking clears all grants.
+        handler.revoke_all_grants();
+        assert!(handler.active_grants().is_empty());
+
+        // Disconnect client to drop session cleanly.
+        drop(ipc_call);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    });
+
+    server.stop();
 }
 
 #[test]
-fn test_initialize_and_ping_and_unknown_method_over_websocket() {
+fn test_deprecated_conditional_tools_and_escaping() {
     let _guard = TEST_SERIAL_LOCK.lock();
-    let server = McpServer::new();
-    let _handler = McpHandler::new(&server);
-    assert!(server.start(0));
+    let env = TestEnv::new();
+    let proj_path = env._temp.path().join("reload_test.ao3proj");
 
-    let init_resp = send_ws_request(
-        &server.url(),
-        json!({
+    let mut proj = make_sample_project_with_two_chapters();
+    ProjectSerializer::save(&proj_path, &proj).expect("save");
+    proj.file_path = proj_path.to_string_lossy().to_string();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            allow_disk_reload: false,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(proj));
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "EscTester", "1.0").await;
+
+        // Deprecated load_project & save_project
+        let (load_res, load_err) = client.call_tool("load_project", json!({})).await;
+        assert!(load_err);
+        assert!(load_res.to_string().contains("deprecated"));
+
+        let (save_res, save_err) = client.call_tool("save_project", json!({})).await;
+        assert!(save_err);
+        assert!(save_res.to_string().contains("deprecated"));
+
+        // Migrating get_preview_screenshot
+        let (shot_res, shot_err) = client.call_tool("get_preview_screenshot", json!({})).await;
+        assert!(shot_err);
+        assert!(shot_res.to_string().to_lowercase().contains("migrat"));
+
+        // Attribute escaping in insert_image_embed
+        let (img_res, img_err) = client
+            .call_tool(
+                "insert_image_embed",
+                json!({
+                    "chapterIndex": 0,
+                    "url": "https://example.com/pic.png?a=1&b=2",
+                    "alt": "bad\" onclick=\"alert(1)",
+                    "title": "<script>"
+                }),
+            )
+            .await;
+        assert!(!img_err, "insert_image failed: {}", img_res);
+        let (ch0, _) = client
+            .call_tool("get_chapter", json!({ "chapterIndex": 0 }))
+            .await;
+        let ch0_html = ch0["html"].as_str().unwrap_or("");
+        assert!(ch0_html.contains("&quot;"));
+        assert!(ch0_html.contains("&lt;script&gt;"));
+        assert!(!ch0_html.contains("onclick=\"alert"));
+
+        // XML escaping in metadata resource
+        let meta_xml = client
+            .read_resource("ensemble://project/metadata.xml")
+            .await
+            .expect("metadata xml");
+        assert!(meta_xml.contains("Harbor Lights &amp; &lt;Storms&gt;"));
+
+        // Conditional reload_project(fromDisk: true)
+        let (_, reload_blocked) = client
+            .call_tool("reload_project", json!({ "fromDisk": true }))
+            .await;
+        assert!(reload_blocked);
+
+        // Write updated chapter externally to disk, then enable flag.
+        let mut ext_proj = make_sample_project_with_two_chapters();
+        ext_proj.chapters[0].set_html_modified("<p>Reloaded from disk.</p>".to_string());
+        ProjectSerializer::save(&proj_path, &ext_proj).expect("external save");
+
+        handler.update_security_config(McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            allow_disk_reload: true,
+            ..Default::default()
+        });
+        let (reload_ok, reload_err) = client
+            .call_tool("reload_project", json!({ "fromDisk": true }))
+            .await;
+        assert!(!reload_err, "reload failed: {}", reload_ok);
+        let (ch0_after, _) = client
+            .call_tool("get_chapter", json!({ "chapterIndex": 0 }))
+            .await;
+        assert_eq!(ch0_after["html"].as_str(), Some("<p>Reloaded from disk.</p>"));
+    });
+
+    server.stop();
+}
+
+#[test]
+fn test_get_snapshot_diff_honors_base_commit_and_splits_chapters() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AlwaysAllow,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(make_sample_project_with_two_chapters()));
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "DiffTester", "1.0").await;
+
+        let (c1, _) = client
+            .call_tool("add_history_commit", json!({ "message": "Base checkpoint" }))
+            .await;
+        let id1 = c1["commitId"].as_str().expect("id1").to_string();
+
+        client
+            .call_tool(
+                "update_chapter_html",
+                json!({ "chapterIndex": 0, "html": "<p>Chapter one revised text.</p>" }),
+            )
+            .await;
+        client
+            .call_tool(
+                "update_chapter_html",
+                json!({ "chapterIndex": 1, "html": "<p>Chapter two revised text.</p>" }),
+            )
+            .await;
+
+        let (c2, _) = client
+            .call_tool("add_history_commit", json!({ "message": "Two chapters updated" }))
+            .await;
+        let id2 = c2["commitId"].as_str().expect("id2").to_string();
+
+        let (diff, is_err) = client
+            .call_tool(
+                "get_snapshot_diff",
+                json!({ "commitId": id2, "baseCommitId": id1 }),
+            )
+            .await;
+        assert!(!is_err, "diff failed: {}", diff);
+        assert_eq!(diff["baseCommitId"].as_str(), Some(id1.as_str()));
+        let chapters = diff["chapterDiffs"].as_array().expect("chapterDiffs");
+        assert!(chapters.len() >= 2);
+        let d0 = chapters[0]["unifiedDiff"].as_str().unwrap_or("");
+        let d1 = chapters[1]["unifiedDiff"].as_str().unwrap_or("");
+        assert_ne!(d0, d1);
+        assert!(d0.contains("Chapter one revised"));
+        assert!(d1.contains("Chapter two revised"));
+    });
+
+    server.stop();
+}
+
+#[test]
+fn test_opt_in_streamable_http_auth_origin_and_probe() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::ReadOnly,
+            http_enabled: true,
+            ..Default::default()
+        },
+    );
+    handler.set_project(Some(make_sample_project_with_two_chapters()));
+
+    assert!(server.start_with_options(0, true));
+    assert!(server.is_http_enabled());
+    let url = server.url();
+    let token = server.auth_token();
+    assert!(!token.is_empty());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        let init_body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2024-11-05",
-                "clientInfo": { "name": "test-client", "version": "1.0" }
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "HttpClient", "version": "1.0" }
             }
-        }),
-    );
-    assert_eq!(init_resp.get("id").and_then(|v| v.as_i64()), Some(1));
-    let result = init_resp.get("result").expect("result");
-    assert_eq!(
-        result.get("protocolVersion").and_then(|v| v.as_str()),
-        Some("2024-11-05")
-    );
-    assert_eq!(
-        result
-            .get("serverInfo")
-            .and_then(|s| s.get("name"))
-            .and_then(|v| v.as_str()),
-        Some("ensemble-ao3-typewriter")
-    );
+        });
 
-    let ping_resp = send_ws_request(
-        &server.url(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "ping"
-        }),
-    );
-    assert_eq!(ping_resp.get("id").and_then(|v| v.as_i64()), Some(2));
-    assert!(ping_resp.get("result").unwrap().is_object());
+        // 1. Missing Bearer token -> 401
+        let unauth = http
+            .post(&url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .expect("http req");
+        assert_eq!(unauth.status().as_u16(), 401);
 
-    let unknown_resp = send_ws_request(
-        &server.url(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "nonexistent/method"
-        }),
-    );
-    assert_eq!(
-        unknown_resp
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(|v| v.as_i64()),
-        Some(-32601)
-    );
+        // 2. Wrong Bearer token -> 401
+        let wrong = http
+            .post(&url)
+            .header("Authorization", "Bearer invalid-token")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .expect("http req");
+        assert_eq!(wrong.status().as_u16(), 401);
 
-    let tools_resp = send_ws_request(
-        &server.url(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/list"
-        }),
-    );
-    let tools = tools_resp
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(|t| t.as_array())
-        .expect("tools array");
-    assert!(tools.len() >= 34);
-    let has_tool = |name: &str| {
-        tools
-            .iter()
-            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
-    };
-    assert!(has_tool("get_project_summary"));
-    assert!(has_tool("list_chapters"));
-    assert!(has_tool("get_chapter"));
-    assert!(has_tool("update_chapter_html"));
-    assert!(has_tool("add_chapter"));
-    assert!(has_tool("delete_chapter"));
-    assert!(has_tool("reorder_chapters"));
-    assert!(has_tool("get_workskin_css"));
-    assert!(has_tool("set_workskin_css"));
-    assert!(has_tool("get_problems"));
-    assert!(has_tool("load_project"));
-    assert!(has_tool("save_project"));
-    assert!(has_tool("get_project_history"));
-    assert!(has_tool("add_history_commit"));
-    assert!(has_tool("get_snapshot_diff"));
-    assert!(has_tool("test_firewall_connection"));
-    assert!(has_tool("reload_project"));
-    assert!(has_tool("get_preview_screenshot"));
-}
+        // 3. Browser Origin header -> 403
+        let evil_origin = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Origin", "https://evil.example")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .expect("http req");
+        assert_eq!(evil_origin.status().as_u16(), 403);
 
-#[test]
-fn test_project_and_chapter_tools_lifecycle() {
-    let _guard = TEST_SERIAL_LOCK.lock();
-    let server = McpServer::new();
-    let handler = McpHandler::new(&server);
+        // 4. Valid Bearer, no Origin -> 200
+        let ok = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .expect("http req");
+        assert_eq!(ok.status().as_u16(), 200);
 
-    // Without project open -> returns isError: true
-    let (no_proj_data, no_proj_err) = call_tool(&handler, "get_project_summary", json!({}));
-    assert!(no_proj_err);
-    assert!(no_proj_data
-        .get("_rawText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .contains("No project is currently open"));
-
-    handler.open_new_project();
-
-    let (sum_data, sum_err) = call_tool(&handler, "get_project_summary", json!({}));
-    assert!(!sum_err);
-    assert_eq!(
-        sum_data.get("title").and_then(|v| v.as_str()),
-        Some("Untitled Work")
-    );
-    assert_eq!(sum_data.get("chapterCount").and_then(|v| v.as_u64()), Some(1));
-
-    // Update chapter HTML with script sanitization
-    let (upd_data, upd_err) = call_tool(
-        &handler,
-        "update_chapter_html",
-        json!({
-            "chapterIndex": 0,
-            "title": "Prologue: The Beginning",
-            "html": "<p>The stars shone brightly.</p><script>evil()</script>",
-            "summary": "In which our story begins.",
-            "sanitize": true
-        }),
-    );
-    assert!(!upd_err);
-    assert_eq!(upd_data.get("success").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(
-        upd_data.get("title").and_then(|v| v.as_str()),
-        Some("Prologue: The Beginning")
-    );
-    assert_eq!(upd_data.get("wordCount").and_then(|v| v.as_i64()), Some(4));
-
-    let (ch_data, ch_err) = call_tool(&handler, "get_chapter", json!({ "chapterIndex": 0 }));
-    assert!(!ch_err);
-    let ch_html = ch_data.get("html").and_then(|v| v.as_str()).unwrap_or("");
-    assert!(ch_html.contains("stars shone brightly"));
-    assert!(!ch_html.contains("<script"));
-
-    // Add second chapter
-    let (add_data, add_err) = call_tool(
-        &handler,
-        "add_chapter",
-        json!({
-            "title": "Chapter 2: The Journey",
-            "html": "<p>They walked for miles across the valley.</p>"
-        }),
-    );
-    assert!(!add_err);
-    assert_eq!(add_data.get("chapterIndex").and_then(|v| v.as_u64()), Some(1));
-    assert_eq!(add_data.get("chapterCount").and_then(|v| v.as_u64()), Some(2));
-
-    // Reorder chapters (swap 0 and 1)
-    let (reord_data, reord_err) = call_tool(
-        &handler,
-        "reorder_chapters",
-        json!({ "fromIndex": 0, "toIndex": 1 }),
-    );
-    assert!(!reord_err);
-    assert_eq!(reord_data.get("success").and_then(|v| v.as_bool()), Some(true));
-
-    let (ch0_after, _) = call_tool(&handler, "get_chapter", json!({ "chapterIndex": 0 }));
-    assert_eq!(
-        ch0_after.get("title").and_then(|v| v.as_str()),
-        Some("Chapter 2: The Journey")
-    );
-
-    // Delete chapter 1
-    let (del_data, del_err) = call_tool(&handler, "delete_chapter", json!({ "chapterIndex": 1 }));
-    assert!(!del_err);
-    assert_eq!(
-        del_data.get("remainingChapterCount").and_then(|v| v.as_u64()),
-        Some(1)
-    );
-
-    // Cannot delete last remaining chapter
-    let (_, del_last_err) = call_tool(&handler, "delete_chapter", json!({ "chapterIndex": 0 }));
-    assert!(del_last_err);
-
-    // Workskin CSS get and set
-    let (ws_set, ws_err) = call_tool(
-        &handler,
-        "set_workskin_css",
-        json!({ "css": "#workskin .chat { color: #ff5500; font-weight: bold; }" }),
-    );
-    assert!(!ws_err);
-    assert_eq!(ws_set.get("success").and_then(|v| v.as_bool()), Some(true));
-
-    let (ws_get, _) = call_tool(&handler, "get_workskin_css", json!({}));
-    assert!(ws_get
-        .get("css")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .contains("#workskin .chat"));
-
-    // Save and load project roundtrip + history + snapshot diff
-    let temp_dir = TempDir::new().unwrap();
-    let save_path = temp_dir.path().join("mcp_test.ao3proj");
-    let save_path_str = save_path.to_string_lossy().to_string();
-
-    let (save_data, save_err) = call_tool(
-        &handler,
-        "save_project",
-        json!({
-            "filePath": save_path_str,
-            "commitMessage": "Initial MCP save",
-            "author": "Claude Agent"
-        }),
-    );
-    assert!(!save_err);
-    assert_eq!(save_data.get("success").and_then(|v| v.as_bool()), Some(true));
-    assert!(save_path.exists());
-
-    let (hist_data, hist_err) = call_tool(&handler, "get_project_history", json!({}));
-    assert!(!hist_err);
-    let commits = hist_data
-        .get("commits")
-        .and_then(|v| v.as_array())
-        .expect("commits array");
-    assert!(!commits.is_empty());
-    let first_commit_id = commits[0]
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap()
-        .to_string();
-
-    let (diff_data, diff_err) = call_tool(
-        &handler,
-        "get_snapshot_diff",
-        json!({ "commitId": first_commit_id }),
-    );
-    assert!(!diff_err);
-    assert!(diff_data.get("chapterDiffs").unwrap().is_array());
-    assert!(diff_data.get("summary").unwrap().is_object());
-
-    let (_, bad_diff_err) = call_tool(
-        &handler,
-        "get_snapshot_diff",
-        json!({ "commitId": "nonexistent-commit-999" }),
-    );
-    assert!(bad_diff_err);
-
-    // Reload project from disk
-    let (reload_data, reload_err) =
-        call_tool(&handler, "reload_project", json!({ "fromDisk": true }));
-    assert!(!reload_err);
-    assert_eq!(
-        reload_data.get("reloadedFromDisk").and_then(|v| v.as_bool()),
-        Some(true)
-    );
-
-    // Preview screenshot returns multi-item content [text, image]
-    let sc_req = json!({
-        "jsonrpc": "2.0",
-        "id": 99,
-        "method": "tools/call",
-        "params": {
-            "name": "get_preview_screenshot",
-            "arguments": { "chapterIndex": 0 }
-        }
+        let probe = handler.test_connection().await;
+        assert!(probe.success);
+        assert!(probe.ipc_reachable);
+        assert!(probe.loopback_reachable);
+        assert!(probe.http_auth_enforced);
     });
-    let sc_raw = handler.handle_message(1, &sc_req.to_string()).unwrap();
-    let sc_resp: Value = serde_json::from_str(&sc_raw).unwrap();
-    let sc_content = sc_resp["result"]["content"].as_array().unwrap();
-    assert_eq!(sc_content.len(), 2);
-    assert_eq!(sc_content[0]["type"].as_str(), Some("text"));
-    assert_eq!(sc_content[1]["type"].as_str(), Some("image"));
-    assert_eq!(sc_content[1]["mimeType"].as_str(), Some("image/png"));
-    let png_bytes = BASE64
-        .decode(sc_content[1]["data"].as_str().unwrap())
-        .unwrap();
-    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    assert!(server.set_http_enabled(false, 0));
+    assert!(!server.is_http_enabled());
+    assert!(server.is_running());
+
+    server.stop();
 }
 
 #[test]
-fn test_agentic_workspace_and_activity_monitor() {
+fn test_installer_unified_key_and_harness_detection() {
     let _guard = TEST_SERIAL_LOCK.lock();
-    let server = McpServer::new();
-    let handler = McpHandler::new(&server);
-    handler.open_new_project();
+    let env = TestEnv::new();
+    let home = env.home_dir();
 
-    let (reg_data, reg_err) = call_tool(
-        &handler,
-        "register_agent_presence",
-        json!({
-            "name": "Claude 3.7 Sonnet",
-            "model": "claude-3-7-sonnet-20250219",
-            "role": "co-author",
-            "status": "Drafting Chapter 1"
-        }),
-    );
-    assert!(!reg_err);
-    assert_eq!(reg_data["success"].as_bool(), Some(true));
+    // Only simulate Antigravity and .agents directories present; Claude Desktop & Claude Code absent.
+    fs::create_dir_all(home.join(".gemini/antigravity/skills")).expect("ag dir");
+    fs::create_dir_all(home.join(".agents")).expect("agents dir");
 
-    let (pres_data, pres_err) = call_tool(&handler, "get_agent_presence", json!({}));
-    assert!(!pres_err);
-    assert_eq!(pres_data["activeAgentCount"].as_u64(), Some(1));
-
-    let (w_data, w_err) = call_tool(
-        &handler,
-        "write_agentic_file",
-        json!({
-            "file": "instructions",
-            "content": "Keep all dialogue in third-person limited POV."
-        }),
-    );
-    assert!(!w_err);
-    assert_eq!(w_data["success"].as_bool(), Some(true));
-
-    let (r_data, r_err) = call_tool(
-        &handler,
-        "read_agentic_file",
-        json!({ "file": "instructions" }),
-    );
-    assert!(!r_err);
-    assert_eq!(
-        r_data["content"].as_str(),
-        Some("Keep all dialogue in third-person limited POV.")
-    );
-
-    let (th_data, th_err) = call_tool(
-        &handler,
-        "post_agent_thought",
-        json!({
-            "thought": "Checking pacing in scene 2.",
-            "category": "pacing"
-        }),
-    );
-    assert!(!th_err);
-    assert_eq!(th_data["recorded"].as_bool(), Some(true));
-
-    let events = handler.activity_events();
-    assert!(events.len() >= 3);
-    assert!(events
-        .iter()
-        .any(|e| e.event_type == AgentActivityType::Thought
-            && e.summary == "Checking pacing in scene 2."));
-
-    // Verify chronological sorting & deduplication helper
-    let mut dup_events = events.clone();
-    dup_events.push(events[0].clone());
-    sort_and_deduplicate_events(&mut dup_events);
-    assert_eq!(dup_events.len(), events.len());
-}
-
-#[test]
-fn test_lore_graph_and_lore_data_and_metadata_and_image_embeds() {
-    let _guard = TEST_SERIAL_LOCK.lock();
-    let server = McpServer::new();
-    let handler = McpHandler::new(&server);
-    handler.open_new_project();
-
-    // 1. get_lore_graph
-    let (lg_data, lg_err) = call_tool(&handler, "get_lore_graph", json!({}));
-    assert!(!lg_err);
-    assert_eq!(lg_data["magicHeaderValid"].as_bool(), Some(true));
-    assert_eq!(
-        lg_data["magicHeaderHex"].as_str(),
-        Some("89 47 52 50 48 01 0D 0A")
-    );
-    assert!(lg_data["grammarSpecification"]
-        .as_str()
-        .unwrap_or("")
-        .contains("89 47 52 50 48 01 0D 0A"));
-
-    // 2. add_lore_node, connect_lore_nodes, move_lore_node
-    let (_, n1_err) = call_tool(
-        &handler,
-        "add_lore_node",
-        json!({
-            "id": "hero",
-            "label": "Aria Vance",
-            "type": "character",
-            "x": 100,
-            "y": 150,
-            "shape": "rounded",
-            "color": "#3b82f6"
-        }),
-    );
-    assert!(!n1_err);
-
-    let (_, n2_err) = call_tool(
-        &handler,
-        "add_lore_node",
-        json!({
-            "id": "sanctuary",
-            "label": "The Astral Sanctuary",
-            "type": "location",
-            "x": 420,
-            "y": 150,
-            "shape": "hexagon",
-            "color": "#10b981"
-        }),
-    );
-    assert!(!n2_err);
-
-    let (_, conn_err) = call_tool(
-        &handler,
-        "connect_lore_nodes",
-        json!({
-            "fromNodeId": "hero",
-            "toNodeId": "sanctuary",
-            "arrow": "->",
-            "label": "discovers",
-            "style": "dashed"
-        }),
-    );
-    assert!(!conn_err);
-
-    let (mv_data, mv_err) = call_tool(
-        &handler,
-        "move_lore_node",
-        json!({
-            "nodeId": "hero",
-            "x": 250.5,
-            "y": 310.0
-        }),
-    );
-    assert!(!mv_err);
-    assert_eq!(mv_data["newX"].as_f64(), Some(250.5));
-
-    // Semantic validation rejects invalid node type or missing target node
-    let (_, bad_type_err) = call_tool(
-        &handler,
-        "add_lore_node",
-        json!({ "id": "bad", "label": "Bad", "type": "spaceship" }),
-    );
-    assert!(bad_type_err);
-
-    let (_, bad_conn_err) = call_tool(
-        &handler,
-        "connect_lore_nodes",
-        json!({ "fromNodeId": "hero", "toNodeId": "missing_node" }),
-    );
-    assert!(bad_conn_err);
-
-    // 3. manage_lore_data CRUD
-    let (_, ent_err) = call_tool(
-        &handler,
-        "manage_lore_data",
-        json!({
-            "action": "add_entity",
-            "id": "aria",
-            "name": "Aria Vance",
-            "category": "character",
-            "description": "Star-navigator of the Seventh Fleet.",
-            "tags": ["protagonist", "navigator"]
-        }),
-    );
-    assert!(!ent_err);
-
-    // Rejects unknown fields in manage_lore_data
-    let (bad_field_data, bad_field_err) = call_tool(
-        &handler,
-        "manage_lore_data",
-        json!({
-            "action": "add_history",
-            "title": "The Shattering",
-            "event": "Wrong field name"
-        }),
-    );
-    assert!(bad_field_err);
-    assert!(bad_field_data["_rawText"]
-        .as_str()
-        .unwrap_or("")
-        .contains("Unrecognized field(s) 'event'"));
-
-    // Reset default graph 'data' via remove_graph
-    let (rm_graph_data, rm_graph_err) = call_tool(
-        &handler,
-        "manage_lore_data",
-        json!({ "action": "remove_graph", "name": "data" }),
-    );
-    assert!(!rm_graph_err);
-    assert_eq!(rm_graph_data["isDefaultGraph"].as_bool(), Some(true));
-    assert_eq!(rm_graph_data["resetToEmpty"].as_bool(), Some(true));
-
-    // 4. update_project_metadata
-    let (meta_data, meta_err) = call_tool(
-        &handler,
-        "update_project_metadata",
-        json!({
-            "title": "Echoes of the Astral Sea",
-            "author": "StarlightScribe",
-            "rating": "Teen And Up Audiences",
-            "fandoms": ["Original Work", "Astral Chronicles"]
-        }),
-    );
-    assert!(!meta_err);
-    assert_eq!(
-        meta_data["title"].as_str(),
-        Some("Echoes of the Astral Sea")
-    );
-
-    // 5. insert_image_embed & list_image_embeds
-    let (img_ins, img_err) = call_tool(
-        &handler,
-        "insert_image_embed",
-        json!({
-            "chapterIndex": 0,
-            "url": "https://images.example.com/art/scene1.png",
-            "alt": "Concept art of scene 1",
-            "title": "Scene 1 Illustration",
-            "width": 800,
-            "height": 600,
-            "alignment": "center",
-            "wrapInLink": true
-        }),
-    );
-    assert!(!img_err);
-    assert_eq!(img_ins["success"].as_bool(), Some(true));
-
-    let (img_list, list_err) = call_tool(&handler, "list_image_embeds", json!({}));
-    assert!(!list_err);
-    assert_eq!(img_list["totalImageEmbeds"].as_u64(), Some(1));
-    assert_eq!(
-        img_list["imageEmbeds"][0]["url"].as_str(),
-        Some("https://images.example.com/art/scene1.png")
-    );
-
-    // Verify binary .grph header persists inside .ao3proj archive
-    let temp_dir = TempDir::new().unwrap();
-    let archive_path = temp_dir.path().join("lore_test.ao3proj");
-    assert!(handler.save_project_file(&archive_path.to_string_lossy()));
-    let mut loaded = ensemble_core::project::Ao3Project::new();
-    ProjectSerializer::load(&archive_path, &mut loaded).expect("load archive");
-    let raw_grph = loaded.lore.graph("data").unwrap().to_grph_bytes();
-    assert!(raw_grph.starts_with(&GRPH_MAGIC_BYTES));
-}
-
-#[test]
-fn test_agent_installer_generates_manual_and_preserves_existing_configs() {
-    let _guard = TEST_SERIAL_LOCK.lock();
-    let manual = McpAgentInstaller::generate_manual_markdown("/usr/local/bin/ensemble", 26303);
-    assert!(manual.contains("Ensemble MCP Server"));
-    assert!(manual.contains("ensemble-ao3-typewriter"));
-    assert!(manual.contains("/usr/local/bin/ensemble"));
-    assert!(manual.contains("--mcp-bridge"));
-    assert!(manual.contains("get_project_summary"));
-    assert!(manual.contains("get_lore_graph"));
-    assert!(manual.contains("ensemble://project/metadata.xml"));
-
-    let temp_home = TempDir::new().unwrap();
-    let old_home = std::env::var("HOME").ok();
-    std::env::set_var("HOME", temp_home.path());
-
-    // Pre-populate .claude.json with an existing server
-    let claude_code_path = temp_home.path().join(".claude.json");
-    let existing = json!({
-        "customUserSetting": true,
-        "mcpServers": {
-            "other-existing-server": {
-                "command": "/usr/bin/npx",
-                "args": ["-y", "@modelcontextprotocol/server-filesystem"]
-            }
-        }
-    });
-    fs::write(
-        &claude_code_path,
-        serde_json::to_string_pretty(&existing).unwrap(),
-    )
-    .unwrap();
-
-    let res = McpAgentInstaller::install_all("/opt/ensemble/bin/ensemble", 26310);
-    assert!(res.success);
-    assert!(res.updated_configs.len() >= 3);
-    assert!(res.installed_manuals.len() >= 2);
-
-    let updated_raw = fs::read_to_string(&claude_code_path).unwrap();
-    let updated_json: Value = serde_json::from_str(&updated_raw).unwrap();
-    assert_eq!(updated_json["customUserSetting"].as_bool(), Some(true));
-    assert!(updated_json["mcpServers"]["other-existing-server"].is_object());
-    assert_eq!(
-        updated_json["mcpServers"]["ensemble-ao3-typewriter"]["command"].as_str(),
-        Some("/opt/ensemble/bin/ensemble")
-    );
-    assert_eq!(
-        updated_json["mcpServers"]["ensemble-ao3-typewriter"]["env"]["ENSEMBLE_MCP_PORT"].as_str(),
-        Some("26310")
-    );
-
-    let agy_skill = temp_home
-        .path()
-        .join(".gemini/antigravity/skills/ensemble-mcp/SKILL.md");
-    assert!(agy_skill.exists());
-    let skill_text = fs::read_to_string(&agy_skill).unwrap();
-    assert!(skill_text.starts_with("---\nname: ensemble-mcp"));
-
-    if let Some(h) = old_home {
-        std::env::set_var("HOME", h);
+    assert_eq!(BUNDLED_SKILLS.len(), 5);
+    for skill in BUNDLED_SKILLS {
+        assert!(skill.markdown.starts_with("---\n"));
+        assert!(!skill.markdown.contains('—'));
     }
+
+    let manual = McpAgentInstaller::generate_manual_markdown("/opt/ensemble/bin/ensemble", 26303);
+    assert!(!manual.contains('—'), "manual must not contain em dashes");
+    assert!(manual.contains("--mcp-bridge"));
+    assert!(manual.contains("ensemble-ao3-typewriter"));
+    assert!(manual.contains("Coming Soon"));
+
+    let res = McpAgentInstaller::install_all("/opt/ensemble/bin/ensemble", 26303);
+    assert!(res.success, "installer errors: {:?}", res.errors);
+    assert!(!res.updated_configs.is_empty());
+    assert!(res.skipped_targets.iter().any(|s| s.contains("Claude Code")));
+    assert!(res.skipped_targets.iter().any(|s| s.contains("Claude Desktop")));
+
+    let ag_cfg_path = home.join(".gemini/antigravity/mcp_config.json");
+    let ag_raw = fs::read_to_string(&ag_cfg_path).expect("ag config written");
+    let ag_json: Value = serde_json::from_str(&ag_raw).expect("valid json");
+    assert!(ag_json["mcpServers"]["ensemble-ao3-typewriter"].is_object());
+    assert!(ag_json["mcpServers"]["ensemble"].is_null());
+    assert!(!home.join(".claude.json").exists());
+
+    for skill in BUNDLED_SKILLS {
+        assert!(
+            env._temp
+                .path()
+                .join("config/skills")
+                .join(skill.slug)
+                .join("SKILL.md")
+                .is_file(),
+            "missing local extracted skill {}",
+            skill.slug
+        );
+        assert!(
+            home.join(".gemini/antigravity/skills")
+                .join(skill.slug)
+                .join("SKILL.md")
+                .is_file(),
+            "missing AGY extracted skill {}",
+            skill.slug
+        );
+        assert!(
+            home.join(".agents/skills")
+                .join(skill.slug)
+                .join("SKILL.md")
+                .is_file(),
+            "missing .agents extracted skill {}",
+            skill.slug
+        );
+    }
+}
+
+#[test]
+fn test_guide_mcp_resources_and_bundling_via_ipc() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::ReadOnly,
+            ..Default::default()
+        },
+    );
+    handler.open_new_project();
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "GuideReader", "1.0").await;
+
+        let list_resp = client.request("resources/list", json!({})).await;
+        let uris: Vec<&str> = list_resp
+            .pointer("/result/resources")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| r.get("uri").and_then(|u| u.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        assert!(uris.contains(&"ensemble://guide/co-authoring"));
+        for skill in BUNDLED_SKILLS {
+            assert!(uris.contains(&skill.uri), "missing URI {}", skill.uri);
+        }
+
+        let coauthor = client
+            .read_resource("ensemble://guide/co-authoring")
+            .await
+            .expect("co-authoring guide");
+        assert!(coauthor.contains("Ensemble Studio Core Co-Authoring Guide"));
+        assert!(coauthor.contains("Dead Dove: Do Not Eat"));
+        assert!(!coauthor.contains('—'));
+
+        let mature = client
+            .read_resource("ensemble://guide/mature-content")
+            .await
+            .expect("mature guide");
+        assert!(mature.contains("offline local AI models"));
+    });
+
+    server.stop();
 }

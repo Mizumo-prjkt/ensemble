@@ -51,8 +51,12 @@ html5ever = "0.29"
 markup5ever_rcdom = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "json", "blocking"] }
 tokio = { version = "1.41", features = ["full"] }
-tokio-tungstenite = "0.24"
-futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+rmcp = { version = "3.13", features = ["server", "macros", "schemars", "transport-async-rw", "transport-streamable-http-server"] }
+schemars = "1.2"
+axum = "0.8"
+tower = "0.5"
+http = "1"
 url = "2.5"
 clap = { version = "4.5", features = ["derive"] }
 interprocess = "2.2"

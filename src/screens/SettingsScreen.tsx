@@ -1,12 +1,17 @@
 import { useId, useMemo, useState } from "react";
 import { Button } from "../components/ui/Button";
 import { Icon } from "../components/ui/Icon";
-import type { PopoverMenuItem } from "../components/ui/PopoverMenu";
 import { SelectField, type SelectOption } from "../components/ui/SelectField";
-import { SplitPillButton } from "../components/ui/SplitPillButton";
 import { EmptyStateCard } from "../components/ui/StateCards";
 import { SwitchControl } from "../components/ui/SwitchControl";
-import type { AppSettingsDto, ContextMenuStyle, McpStatusDto, ThemeStateDto } from "../types/ipc";
+import type {
+  AppSettingsDto,
+  ContextMenuStyle,
+  McpAccessMode,
+  McpStatusDto,
+  McpTestResultDto,
+  ThemeStateDto,
+} from "../types/ipc";
 
 export interface SettingsScreenProps {
   themeState: ThemeStateDto;
@@ -19,6 +24,8 @@ export interface SettingsScreenProps {
   onResetDefaults: () => void;
   onRescanWallpaper: () => void;
   onToggleMcp: (enabled: boolean) => void;
+  onTestMcpConnection: () => Promise<McpTestResultDto>;
+  onRevokeAllMcpGrants: () => void;
   onInstallMcpConfigs: () => void;
   onCopyMcpEndpoint: () => void;
   onOpenPlugins?: () => void;
@@ -64,7 +71,7 @@ const CATEGORIES: CategoryMeta[] = [
     id: "mcp",
     label: "AI & MCP Server",
     icon: "hub",
-    keywords: "mcp websocket endpoint 26303 client config llm bridge workspace access reset defaults",
+    keywords: "mcp ipc streamable http bearer 26303 ask write read-only approval revision reload client config revoke",
   },
   {
     id: "plugins",
@@ -207,6 +214,8 @@ export function SettingsScreen({
   onResetDefaults,
   onRescanWallpaper,
   onToggleMcp,
+  onTestMcpConnection,
+  onRevokeAllMcpGrants,
   onInstallMcpConfigs,
   onCopyMcpEndpoint,
   onOpenPlugins,
@@ -217,6 +226,22 @@ export function SettingsScreen({
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>("appearance");
   const [searchQuery, setSearchQuery] = useState("");
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
+  const [testingMcp, setTestingMcp] = useState(false);
+  const [mcpTestResult, setMcpTestResult] = useState<McpTestResultDto | null>(null);
+  const [mcpTestError, setMcpTestError] = useState<string | null>(null);
+
+  const handleRunMcpTest = async () => {
+    setTestingMcp(true);
+    setMcpTestError(null);
+    try {
+      const res = await onTestMcpConnection();
+      setMcpTestResult(res);
+    } catch (err) {
+      setMcpTestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingMcp(false);
+    }
+  };
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -235,37 +260,32 @@ export function SettingsScreen({
     window.setTimeout(() => setCopiedEndpoint(false), 1800);
   };
 
-  const resetMenuItems: PopoverMenuItem[] = [
-    {
-      id: "reset-all",
-      label: "Reset All Preferences",
-      icon: "restart_alt",
-      danger: true,
-      onSelect: onResetDefaults,
-    },
-    {
-      id: "reset-theme",
-      label: "Reset Theme to AO3 Reversi",
-      icon: "palette",
-      onSelect: () => {
-        onSetTheme("reversi");
-        onSetSkinFlavor("ensemble");
-      },
-    },
-    {
-      id: "reset-typography",
-      label: "Reset Typography Defaults",
-      icon: "title",
-      onSelect: () => {
-        onUpdateSettings({
-          ...themeState.settings,
-          proseFont: "Literata",
-          codeFont: "IBM Plex Mono",
-          proseFontSize: 16,
-        });
-      },
-    },
-  ];
+  const handleResetTheme = () => {
+    onSetTheme("reversi");
+    onSetSkinFlavor("ensemble");
+  };
+
+  const handleResetTypography = () => {
+    onUpdateSettings({
+      ...themeState.settings,
+      proseFont: "Literata",
+      codeFont: "IBM Plex Mono",
+      proseFontSize: 16,
+    });
+  };
+
+  const handleResetMcpDefaults = () => {
+    onUpdateSettings({
+      ...themeState.settings,
+      mcpAccessMode: "ask-before-write",
+      mcpAllowDiskReload: false,
+      mcpRequireChapterRevision: false,
+      mcpHttpEnabled: false,
+    });
+    if (mcpStatus.activeGrants.length > 0) {
+      onRevokeAllMcpGrants();
+    }
+  };
 
   // Filter visibility helpers for live search across all sections
   const showAppearanceTheme = isSearching
@@ -308,8 +328,8 @@ export function SettingsScreen({
   const showMcpServer = isSearching
     ? matchesFilter(
         normalizedQuery,
-        "ai embedded mcp server websocket endpoint 26303 workspace access local llm bridge install client config reset defaults",
-        mcpStatus.endpoint,
+        "ai embedded mcp server local ipc streamable http bearer 26303 ask write read-only approval revision reload install client config reset mcp defaults",
+        mcpStatus.endpoint || mcpStatus.ipcPath,
       )
     : activeCategory === "mcp";
 
@@ -369,31 +389,36 @@ export function SettingsScreen({
           </div>
         </div>
 
-        <div className="settings-search">
-          <label htmlFor={searchInputId} className="settings-search__label">
-            Search settings
-          </label>
-          <div className="settings-search__box">
-            <Icon name="search" size={16} className="settings-search__icon" />
-            <input
-              id={searchInputId}
-              type="search"
-              className="settings-search__input"
-              placeholder="Search settings..."
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="settings-search__clear"
-                aria-label="Clear settings search"
-                onClick={() => setSearchQuery("")}
-              >
-                <Icon name="close" size={14} />
-              </button>
-            )}
+        <div className="settings-topbar__right">
+          <div className="settings-search">
+            <label htmlFor={searchInputId} className="settings-search__label">
+              Search settings
+            </label>
+            <div className="settings-search__box">
+              <Icon name="search" size={16} className="settings-search__icon" />
+              <input
+                id={searchInputId}
+                type="search"
+                className="settings-search__input"
+                placeholder="Search settings..."
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="settings-search__clear"
+                  aria-label="Clear settings search"
+                  onClick={() => setSearchQuery("")}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              )}
+            </div>
           </div>
+          <Button variant="outlined" size="sm" icon="restart_alt" onClick={onResetDefaults}>
+            Reset All Preferences
+          </Button>
         </div>
       </header>
 
@@ -457,6 +482,9 @@ export function SettingsScreen({
                       Applies Editorial Material 3 tokens across the shell, toolbars, and manuscript canvas.
                     </p>
                   </div>
+                  <Button variant="outlined" size="sm" icon="restart_alt" onClick={handleResetTheme}>
+                    Reset Theme
+                  </Button>
                 </div>
 
                 <div
@@ -616,6 +644,14 @@ export function SettingsScreen({
                       Controls fonts and scale for the Rich Text canvas and Raw HTML / Work Skin CSS panes.
                     </p>
                   </div>
+                  <Button
+                    variant="outlined"
+                    size="sm"
+                    icon="restart_alt"
+                    onClick={handleResetTypography}
+                  >
+                    Reset Typography
+                  </Button>
                 </div>
 
                 <div className="settings-fields-grid">
@@ -721,10 +757,10 @@ export function SettingsScreen({
                 <div className="settings-card__header">
                   <div>
                     <h2 id="settings-heading-mcp" className="settings-card__title">
-                      AI & Embedded MCP Server
+                      AI &amp; Embedded MCP Server
                     </h2>
                     <p className="settings-card__subtitle">
-                      Expose live project chapters, AO3 lint checks, and Lore Graph tools over local WebSocket IPC.
+                      Expose live project chapters, AO3 lint checks, and Lore Graph tools over a private Local OS IPC socket or opt-in Streamable HTTP.
                     </p>
                   </div>
                 </div>
@@ -733,21 +769,34 @@ export function SettingsScreen({
                   <div className="settings-mcp-endpoint-box__info">
                     <span className="settings-mcp-endpoint-box__status">
                       <Icon
-                        name={mcpStatus.running ? "check_circle" : "pause_circle"}
+                        name={
+                          mcpStatus.running && themeState.settings.allowMcpAccess
+                            ? "check_circle"
+                            : "pause_circle"
+                        }
                         size={16}
                         className={
-                          mcpStatus.running
+                          mcpStatus.running && themeState.settings.allowMcpAccess
                             ? "settings-mcp-status-icon is-online"
                             : "settings-mcp-status-icon is-offline"
                         }
                       />
                       <span>
-                        {mcpStatus.running
-                          ? `Listening (${mcpStatus.connectedClients} ${mcpStatus.connectedClients === 1 ? "client" : "clients"} connected)`
-                          : "Embedded MCP server is stopped"}
+                        {mcpStatus.running && themeState.settings.allowMcpAccess
+                          ? `Active via Local OS IPC (${mcpStatus.connectedClients} ${mcpStatus.connectedClients === 1 ? "session" : "sessions"})`
+                          : mcpStatus.running
+                            ? "MCP access is turned off"
+                            : "Embedded MCP server is stopped"}
                       </span>
                     </span>
-                    <code className="settings-mcp-endpoint-box__code">{mcpStatus.endpoint}</code>
+                    <code className="settings-mcp-endpoint-box__code">
+                      {mcpStatus.ipcPath || "Local OS IPC"}
+                    </code>
+                    {mcpStatus.httpEnabled && mcpStatus.endpoint && (
+                      <span className="settings-mcp-endpoint-box__discovery">
+                        Streamable HTTP (Bearer auth): <code>{mcpStatus.endpoint}</code>
+                      </span>
+                    )}
                     {mcpStatus.discoveryFilePath && (
                       <span className="settings-mcp-endpoint-box__discovery">
                         Discovery file: <code>{mcpStatus.discoveryFilePath}</code>
@@ -760,44 +809,153 @@ export function SettingsScreen({
                     icon={copiedEndpoint ? "check" : "content_copy"}
                     onClick={handleCopyEndpoint}
                   >
-                    {copiedEndpoint ? "Copied" : "Copy Endpoint"}
+                    {copiedEndpoint ? "Copied" : mcpStatus.httpEnabled ? "Copy Endpoint" : "Copy IPC Path"}
                   </Button>
                 </div>
 
                 <div className="settings-switch-list">
                   <SwitchControl
-                    label="Enable Embedded MCP Server"
-                    description={`Run the local WebSocket MCP server on port ${mcpStatus.port}.`}
-                    checked={mcpStatus.running}
-                    onChange={onToggleMcp}
-                  />
-                  <SwitchControl
-                    label="Allow MCP Workspace Access"
-                    description="Permit connected local agents to read and edit open chapters, Work Skins, and Lore Graph entries."
+                    label="Allow MCP access"
+                    description="Master gate for all external AI assistants. When turned off, tool calls, resources, and local HTTP access fail immediately."
                     checked={themeState.settings.allowMcpAccess}
-                    onChange={(checked) => updateSetting("allowMcpAccess", checked)}
-                  />
-                  <SwitchControl
-                    label="Allow Local LLM MCP Bridge"
-                    description="Advertise Ensemble's discovery profile to local LLM clients on this machine."
-                    checked={themeState.settings.localLlmsMcpEnabled}
-                    onChange={(checked) => updateSetting("localLlmsMcpEnabled", checked)}
+                    onChange={(checked) => onToggleMcp(checked)}
                   />
                 </div>
 
+                <fieldset
+                  className="settings-radio-group"
+                  role="radiogroup"
+                  aria-label="MCP Agent Access Mode"
+                  disabled={!themeState.settings.allowMcpAccess}
+                >
+                  <legend className="settings-radio-group__legend">Agent Access Mode</legend>
+                  {(
+                    [
+                      {
+                        value: "ask-before-write",
+                        title: "Ask before write (Recommended)",
+                        desc: "Read tools and resources run immediately. Write and delete tools pause for your decision.",
+                      },
+                      {
+                        value: "always-allow",
+                        title: "Always allow",
+                        desc: "Permit both reads and writes without prompts during trusted local sessions.",
+                      },
+                      {
+                        value: "read-only",
+                        title: "Read-only",
+                        desc: "Allow reading project chapters and resources while blocking every write or delete call.",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = themeState.settings.mcpAccessMode === opt.value;
+                    const disabled = !themeState.settings.allowMcpAccess;
+                    return (
+                      <label
+                        key={opt.value}
+                        className={`settings-radio-option${selected ? " is-selected" : ""}${disabled ? " is-disabled" : ""}`}
+                      >
+                        <input
+                          type="radio"
+                          name="mcp-access-mode"
+                          value={opt.value}
+                          checked={selected}
+                          disabled={disabled}
+                          onChange={() => updateSetting("mcpAccessMode", opt.value as McpAccessMode)}
+                        />
+                        <span className="settings-radio-option__text">
+                          <span className="settings-radio-option__title">{opt.title}</span>
+                          <span className="settings-radio-option__desc">{opt.desc}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </fieldset>
+
+                <div className="settings-switch-list">
+                  <SwitchControl
+                    label="Allow agent-triggered disk reloads"
+                    description="Conditional flag (default OFF): enables reload_project with fromDisk: true when external workflows alter your .ao3proj file."
+                    checked={themeState.settings.mcpAllowDiskReload}
+                    disabled={!themeState.settings.allowMcpAccess}
+                    onChange={(checked) => updateSetting("mcpAllowDiskReload", checked)}
+                  />
+                  <SwitchControl
+                    label="Require optimistic chapter revision checks"
+                    description="Conditional flag (default OFF): requires expectedRevision from get_chapter on chapter writes. Provided revisions are always verified."
+                    checked={themeState.settings.mcpRequireChapterRevision}
+                    disabled={!themeState.settings.allowMcpAccess}
+                    onChange={(checked) => updateSetting("mcpRequireChapterRevision", checked)}
+                  />
+                  <SwitchControl
+                    label="Enable local Streamable HTTP endpoint"
+                    description="Conditional flag (default OFF): starts the loopback Bearer-authenticated /mcp HTTP server alongside Local OS IPC."
+                    checked={themeState.settings.mcpHttpEnabled}
+                    disabled={!themeState.settings.allowMcpAccess}
+                    onChange={(checked) => updateSetting("mcpHttpEnabled", checked)}
+                  />
+                </div>
+
+                {(mcpTestResult || mcpTestError) && (
+                  <div
+                    className={`settings-mcp-test-result ${mcpTestError || !mcpTestResult?.success ? "is-error" : "is-ok"}`}
+                    role="status"
+                  >
+                    <div>
+                      <strong>{mcpTestError ? "Connection probe failed" : mcpTestResult?.statusMessage}</strong>
+                      {mcpTestError && <span>: {mcpTestError}</span>}
+                    </div>
+                    {mcpTestResult && (
+                      <div className="settings-mcp-test-result__meta">
+                        IPC: {mcpTestResult.ipcReachable ? "reachable" : "offline"} | HTTP:{" "}
+                        {mcpTestResult.httpEnabled
+                          ? mcpTestResult.loopbackReachable
+                            ? `active (${mcpTestResult.httpAuthEnforced ? "Bearer + Origin enforced" : "open"})`
+                            : "unreachable"
+                          : "disabled"}{" "}
+                        | Latency: {mcpTestResult.latencyMs}ms
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="settings-actions-row">
+                  <Button
+                    variant="outlined"
+                    icon="network_check"
+                    disabled={testingMcp}
+                    onClick={() => void handleRunMcpTest()}
+                  >
+                    {testingMcp ? "Testing..." : "Test Connection"}
+                  </Button>
                   <Button variant="tonal" icon="hub" onClick={onInstallMcpConfigs}>
                     Install MCP Client Config
                   </Button>
-                  <SplitPillButton
-                    label="Reset Defaults"
-                    icon="restart_alt"
-                    variant="outlined"
-                    align="right"
-                    onPrimaryClick={onResetDefaults}
-                    items={resetMenuItems}
-                    footer="Restores factory AO3 Reversi studio defaults."
-                  />
+                  {mcpStatus.activeGrants.length > 0 && (
+                    <Button variant="outlined" icon="block" onClick={onRevokeAllMcpGrants}>
+                      Revoke grants ({mcpStatus.activeGrants.length})
+                    </Button>
+                  )}
+                  <Button variant="outlined" icon="restart_alt" onClick={handleResetMcpDefaults}>
+                    Reset MCP Defaults
+                  </Button>
+                </div>
+
+                <div className="settings-security-well">
+                  <Icon name="menu_book" size={18} className="settings-security-well__icon" />
+                  <div className="settings-security-well__body">
+                    <div className="settings-security-well__title">
+                      Bundled Agentic Skills (Offline) &amp; AGY Wrapper (Coming Soon)
+                    </div>
+                    <p className="settings-security-well__desc">
+                      Install MCP Client Config extracts 5 focused co-authoring skills locally (
+                      <code>ensemble-studio</code>, <code>ensemble-canon-research</code>,{" "}
+                      <code>ensemble-crackfic-oneshot</code>,{" "}
+                      <code>ensemble-original-worldbuilding</code>,{" "}
+                      <code>ensemble-mature-content</code>), updates the legacy manual, and exposes{" "}
+                      <code>ensemble://guide/*</code> resources. One-click Antigravity plugin packaging is marked Coming Soon.
+                    </p>
+                  </div>
                 </div>
               </section>
             )}

@@ -1,17 +1,30 @@
-//! Ensemble Model Context Protocol (MCP) Server, Stdio Bridge, 34+ Tools, and Agent Config Installer.
-#![recursion_limit = "512"]
-
 pub mod activity;
-
 pub mod bridge;
-pub mod handler;
 pub mod installer;
+pub mod resources;
+pub mod security;
 pub mod server;
+pub mod skills_bundle;
 pub mod tools;
+pub mod transport;
+pub mod workspace;
 
-pub use activity::{sort_and_deduplicate_events, AgentActivityEvent, AgentActivityType};
+pub use activity::{
+    push_bounded_activity, AgentActivityEvent, AgentActivityType, MAX_ACTIVITY_EVENTS,
+};
 pub use bridge::McpBridge;
-pub use handler::{McpHandler, McpWorkspaceState};
 pub use installer::{AgentInstallResult, McpAgentInstaller};
-pub use server::{McpAgentSession, McpServer, McpTestResult, DEFAULT_MCP_PORT};
-pub use tools::get_mcp_all_tool_definitions;
+pub use security::{
+    ActiveGrantInfo, ApprovalBroker, ApprovalDecision, ApprovalPromptSpec, ApprovalRiskLevel,
+    McpAccessMode, McpSecurityConfig, McpSecurityManager, PendingApprovalRequest,
+    TEN_MINUTE_GRANT_DURATION,
+};
+pub use server::{
+    EnsembleMcpService, McpAgentSession, McpHandler, McpServer, McpTestResult, DEFAULT_MCP_PORT,
+};
+pub use skills_bundle::{
+    compiled_legacy_guide_markdown, extract_skills_to_root, BundledSkill, BUNDLED_SKILLS,
+};
+pub use tools::{all_tool_definitions, get_mcp_all_tool_definitions};
+pub use transport::ipc::default_ipc_path;
+pub use workspace::McpWorkspaceState;

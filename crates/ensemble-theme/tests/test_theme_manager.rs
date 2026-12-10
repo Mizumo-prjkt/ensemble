@@ -1,5 +1,5 @@
 use ensemble_core::RgbColor;
-use ensemble_theme::{AppTheme, SkinFlavor, ThemeManager};
+use ensemble_theme::{AppSettings, AppTheme, McpAccessMode, SkinFlavor, ThemeManager};
 
 #[test]
 fn test_theme_manager_and_mutual_exclusivity() {
@@ -99,4 +99,14 @@ fn test_theme_manager_and_mutual_exclusivity() {
     assert_eq!(tm.button_radius(), 4);
     assert_eq!(tm.tab_radius(), 4);
     assert_eq!(tm.card_radius(), 6);
+
+    // 9. First-launch MCP settings default to disabled until user confirms the warning
+    let defaults = AppSettings::default();
+    assert!(!defaults.allow_mcp_access);
+    assert!(!defaults.mcp_enabled);
+    assert!(!defaults.mcp_warning_acknowledged);
+    assert_eq!(defaults.mcp_access_mode, McpAccessMode::AskBeforeWrite);
+    assert!(!defaults.mcp_allow_disk_reload);
+    assert!(!defaults.mcp_require_chapter_revision);
+    assert!(!defaults.mcp_http_enabled);
 }

@@ -113,7 +113,6 @@ pub struct SnapshotDiffDto {
 fn build_workspace_state(ws: &mut McpWorkspaceState) -> WorkspaceStateDto {
     let recent_projects = AppState::load_recent_projects();
     let Some(proj) = ws.project.as_mut() else {
-        ws.active_chapter_index = 0;
         return WorkspaceStateDto {
             has_project: false,
             metadata: None,
@@ -130,7 +129,6 @@ fn build_workspace_state(ws: &mut McpWorkspaceState) -> WorkspaceStateDto {
         proj.active_chapter_index.min(proj.chapters.len() - 1)
     };
     proj.active_chapter_index = active_idx;
-    ws.active_chapter_index = active_idx;
 
     if let Some(active_ch) = proj.chapters.get_mut(active_idx) {
         active_ch.ensure_loaded();
@@ -305,7 +303,6 @@ pub async fn open_project_file(
         let ws_arc = state.handler.workspace();
         let mut ws = ws_arc.lock();
         ws.project = Some(loaded_proj);
-        ws.active_chapter_index = 0;
         build_workspace_state(&mut ws)
     };
 
@@ -475,7 +472,6 @@ pub fn select_chapter(
             return Err(AppError::InvalidChapterIndex(index));
         }
         proj.switch_chapter_with_offload(index);
-        ws.active_chapter_index = proj.active_chapter_index;
         build_workspace_state(&mut ws)
     };
 
@@ -496,7 +492,6 @@ pub fn add_chapter(
         proj.add_chapter(title.trim());
         proj.offload_inactive_chapters();
         proj.mark_dirty_by("user");
-        ws.active_chapter_index = proj.active_chapter_index;
         build_workspace_state(&mut ws)
     };
 
@@ -584,7 +579,6 @@ pub fn delete_chapter(
         proj.remove_chapter(index);
         proj.offload_inactive_chapters();
         proj.mark_dirty_by("user");
-        ws.active_chapter_index = proj.active_chapter_index;
         build_workspace_state(&mut ws)
     };
 
@@ -621,7 +615,6 @@ pub fn restore_deleted_chapter(
         proj.active_chapter_index = insert_at;
         proj.offload_inactive_chapters();
         proj.mark_dirty_by("user");
-        ws.active_chapter_index = insert_at;
 
         DeletedChapterRestoreDto {
             restored_index: insert_at,
@@ -660,7 +653,6 @@ pub fn duplicate_chapter(
         }
         proj.switch_chapter_with_offload(insert_at);
         proj.mark_dirty_by("user");
-        ws.active_chapter_index = proj.active_chapter_index;
         build_workspace_state(&mut ws)
     };
 
@@ -688,7 +680,6 @@ pub fn reorder_chapter(
         }
         proj.move_chapter(from_index, to_index);
         proj.mark_dirty_by("user");
-        ws.active_chapter_index = proj.active_chapter_index;
         build_workspace_state(&mut ws)
     };
 

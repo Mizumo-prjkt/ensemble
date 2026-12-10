@@ -10,10 +10,13 @@ import {
 } from "./lib/tauri";
 import type {
   AppSettingsDto,
+  ApprovalDecision,
   ContextMenuStyle,
   DiagnosticItemDto,
   EditorMode,
   McpStatusDto,
+  McpTestResultDto,
+  PendingApprovalRequestDto,
   PluginInfoDto,
   PluginWindowDescriptorDto,
   ProjectMetadataDto,
@@ -37,6 +40,9 @@ import { ProjectPropertiesModal } from "./components/modals/ProjectPropertiesMod
 import { SnapshotsModal } from "./components/modals/SnapshotsModal";
 import { TaskManagerModal } from "./components/modals/TaskManagerModal";
 import { ImageEmbedModal } from "./components/modals/ImageEmbedModal";
+import { McpApprovalBar } from "./components/modals/McpApprovalBar";
+import { McpApprovalReviewModal } from "./components/modals/McpApprovalReviewModal";
+import { McpFirstEnableWarningModal } from "./components/modals/McpFirstEnableWarningModal";
 import { Ao3ImportModal } from "./components/modals/Ao3ImportModal";
 import { HelpAboutModal } from "./components/modals/HelpAboutModal";
 import { PluginWindowsLayer, type PluginFloatingSession } from "./components/plugins/PluginWindowModal";
@@ -105,9 +111,15 @@ const DEFAULT_THEME_STATE: ThemeStateDto = {
     highlightErrors: true,
     hoverErrorDetails: true,
     mimicAo3Body: true,
-    allowMcpAccess: true,
+    allowMcpAccess: false,
     allowApiAccess: false,
     localLlmsMcpEnabled: false,
+    mcpEnabled: false,
+    mcpWarningAcknowledged: false,
+    mcpAccessMode: "ask-before-write",
+    mcpAllowDiskReload: false,
+    mcpRequireChapterRevision: false,
+    mcpHttpEnabled: false,
     proseFont: "Literata",
     codeFont: "IBM Plex Mono",
     proseFontSize: 16,
@@ -118,10 +130,20 @@ const DEFAULT_THEME_STATE: ThemeStateDto = {
 };
 
 const DEFAULT_MCP_STATUS: McpStatusDto = {
-  running: true,
-  port: 26303,
-  endpoint: "ws://127.0.0.1:26303",
+  running: false,
+  allowMcpAccess: false,
+  warningAcknowledged: false,
+  accessMode: "ask-before-write",
+  allowDiskReload: false,
+  requireChapterRevision: false,
+  httpEnabled: false,
+  port: 0,
+  endpoint: "",
+  ipcPath: "~/.config/Ensemble/mcp.sock",
   connectedClients: 0,
+  connectedAgents: [],
+  activeGrants: [],
+  pendingApprovals: [],
   discoveryFilePath: "",
 };
 
@@ -140,6 +162,10 @@ export function App() {
   const [themeState, setThemeState] = useState<ThemeStateDto>(DEFAULT_THEME_STATE);
   const [themePref, setThemePref] = useState<ThemePreference>("reversi");
   const [mcpStatus, setMcpStatus] = useState<McpStatusDto>(DEFAULT_MCP_STATUS);
+  const [reviewingApprovalId, setReviewingApprovalId] = useState<string | null>(null);
+  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
+  const [showMcpWarningModal, setShowMcpWarningModal] = useState(false);
+  const [mcpWarningSubmitting, setMcpWarningSubmitting] = useState(false);
   const [plugins, setPlugins] = useState<PluginInfoDto[]>([]);
   const [snapshotCount, setSnapshotCount] = useState(0);
 
@@ -275,11 +301,14 @@ export function App() {
     void bootstrapApp();
   }, [bootstrapApp]);
 
-  // Listen to backend Tauri events (MCP updates, agent activity, single-instance file open)
+  // Listen to backend Tauri events (MCP updates, approval requests, agent activity, single-instance file open)
   useEffect(() => {
     let unlistenWs: (() => void) | null = null;
     let unlistenOpen: (() => void) | null = null;
     let unlistenActivity: (() => void) | null = null;
+    let unlistenMcpStatus: (() => void) | null = null;
+    let unlistenApprovalReq: (() => void) | null = null;
+    let unlistenApprovalRes: (() => void) | null = null;
 
     void api.onWorkspaceUpdated(async () => {
       try {
@@ -311,10 +340,56 @@ export function App() {
       unlistenActivity = fn;
     });
 
+    void api.onMcpStatusChanged((status) => {
+      setMcpStatus(status);
+      setThemeState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          allowMcpAccess: status.allowMcpAccess,
+          mcpEnabled: status.allowMcpAccess,
+          mcpWarningAcknowledged:
+            prev.settings.mcpWarningAcknowledged || status.warningAcknowledged,
+        },
+      }));
+      setReviewingApprovalId((prev) =>
+        prev && status.pendingApprovals.some((r) => r.requestId === prev) ? prev : null,
+      );
+    }).then((fn) => {
+      unlistenMcpStatus = fn;
+    });
+
+    void api.onMcpApprovalRequested((req: PendingApprovalRequestDto) => {
+      setMcpStatus((prev) => {
+        if (prev.pendingApprovals.some((existing) => existing.requestId === req.requestId)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          pendingApprovals: [...prev.pendingApprovals, req],
+        };
+      });
+    }).then((fn) => {
+      unlistenApprovalReq = fn;
+    });
+
+    void api.onMcpApprovalResolved((requestId) => {
+      setMcpStatus((prev) => ({
+        ...prev,
+        pendingApprovals: prev.pendingApprovals.filter((r) => r.requestId !== requestId),
+      }));
+      setReviewingApprovalId((prev) => (prev === requestId ? null : prev));
+    }).then((fn) => {
+      unlistenApprovalRes = fn;
+    });
+
     return () => {
       unlistenWs?.();
       unlistenOpen?.();
       unlistenActivity?.();
+      unlistenMcpStatus?.();
+      unlistenApprovalReq?.();
+      unlistenApprovalRes?.();
     };
   }, [applyWorkspace, showToast]);
 
@@ -707,31 +782,126 @@ export function App() {
   );
 
   const handleCopyMcpEndpoint = useCallback(async () => {
+    const target = mcpStatus.httpEnabled && mcpStatus.endpoint ? mcpStatus.endpoint : mcpStatus.ipcPath;
+    if (!target) {
+      showToast("No active MCP target available", "warning");
+      return;
+    }
     try {
-      await copyToClipboard(mcpStatus.endpoint);
-      showToast(`Copied ${mcpStatus.endpoint}`, "success");
+      await copyToClipboard(target);
+      showToast(`Copied ${target}`, "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "danger");
     }
-  }, [mcpStatus.endpoint, showToast]);
+  }, [mcpStatus.endpoint, mcpStatus.httpEnabled, mcpStatus.ipcPath, showToast]);
 
   const handleToggleMcp = useCallback(
     async (enabled: boolean) => {
+      if (
+        enabled &&
+        !themeState.settings.mcpWarningAcknowledged &&
+        !mcpStatus.warningAcknowledged
+      ) {
+        setShowMcpWarningModal(true);
+        return;
+      }
       try {
         const next = await api.setMcpEnabled(enabled);
         setMcpStatus(next);
+        setThemeState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            allowMcpAccess: next.allowMcpAccess,
+            mcpEnabled: next.allowMcpAccess,
+            mcpWarningAcknowledged:
+              prev.settings.mcpWarningAcknowledged || next.warningAcknowledged,
+          },
+        }));
         showToast(
-          next.running
-            ? `MCP server listening on ${next.endpoint}`
-            : "Embedded MCP server stopped",
-          "info",
+          next.allowMcpAccess
+            ? next.httpEnabled
+              ? `MCP active via Local IPC and ${next.endpoint}`
+              : "MCP access enabled over Local OS IPC"
+            : "MCP access disabled",
+          next.allowMcpAccess ? "success" : "info",
         );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      }
+    },
+    [mcpStatus.warningAcknowledged, showToast, themeState.settings.mcpWarningAcknowledged],
+  );
+
+  const handleConfirmMcpWarning = useCallback(async () => {
+    setMcpWarningSubmitting(true);
+    try {
+      const next = await api.acknowledgeMcpWarning(true);
+      setMcpStatus(next);
+      setThemeState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          allowMcpAccess: next.allowMcpAccess,
+          mcpEnabled: next.allowMcpAccess,
+          mcpWarningAcknowledged: true,
+        },
+      }));
+      setShowMcpWarningModal(false);
+      showToast(
+        next.httpEnabled
+          ? `MCP active via Local IPC and ${next.endpoint}`
+          : "MCP access enabled over Local OS IPC",
+        "success",
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "danger");
+    } finally {
+      setMcpWarningSubmitting(false);
+    }
+  }, [showToast]);
+
+  const handleResolveMcpApproval = useCallback(
+    async (requestId: string, decision: ApprovalDecision) => {
+      setApprovalSubmitting(true);
+      try {
+        const next = await api.resolveMcpApproval(requestId, decision);
+        setMcpStatus(next);
+        setReviewingApprovalId((prev) => (prev === requestId ? null : prev));
+        if (decision === "deny") {
+          showToast("Denied MCP agent action", "info");
+        } else if (decision === "allow-tool-10m") {
+          showToast("Allowed this action for 10 minutes", "success");
+        } else if (decision === "allow-session") {
+          showToast("Allowed MCP actions for this session", "success");
+        } else {
+          showToast("Allowed MCP agent action once", "success");
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "danger");
+      } finally {
+        setApprovalSubmitting(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleRevokeMcpGrant = useCallback(
+    async (grantId?: string) => {
+      try {
+        const next = await api.revokeMcpGrants(grantId);
+        setMcpStatus(next);
+        showToast(grantId ? "Revoked MCP approval grant" : "Revoked all MCP approval grants", "info");
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), "danger");
       }
     },
     [showToast],
   );
+
+  const handleTestMcpConnection = useCallback(async (): Promise<McpTestResultDto> => {
+    return api.testMcpConnection();
+  }, []);
 
   const handleInstallMcpConfigs = useCallback(async () => {
     try {
@@ -1281,6 +1451,8 @@ export function App() {
               });
             }}
             onToggleMcp={(enabled) => void handleToggleMcp(enabled)}
+            onTestMcpConnection={handleTestMcpConnection}
+            onRevokeAllMcpGrants={() => void handleRevokeMcpGrant()}
             onInstallMcpConfigs={() => void handleInstallMcpConfigs()}
             onCopyMcpEndpoint={() => void handleCopyMcpEndpoint()}
             onOpenPlugins={() => {
@@ -1336,6 +1508,8 @@ export function App() {
         mcpStatus={mcpStatus}
         onCopyMcpEndpoint={() => void handleCopyMcpEndpoint()}
         onToggleMcpServer={(enabled) => void handleToggleMcp(enabled)}
+        onRevokeMcpGrant={(grantId) => void handleRevokeMcpGrant(grantId)}
+        onReviewPendingApproval={(requestId) => setReviewingApprovalId(requestId)}
         onOpenMcpSettings={() => setView("settings")}
         onOpenPlugins={() => {
           setPluginsTab("installed");
@@ -1426,6 +1600,29 @@ export function App() {
         undoLabel={toast.undoLabel}
         onUndo={toast.onUndo}
         onDismiss={dismissToast}
+      />
+
+      <McpApprovalBar
+        pendingApprovals={mcpStatus.pendingApprovals}
+        submitting={approvalSubmitting}
+        onReview={(requestId) => setReviewingApprovalId(requestId)}
+        onDecision={(requestId, decision) => void handleResolveMcpApproval(requestId, decision)}
+      />
+
+      <McpApprovalReviewModal
+        request={
+          mcpStatus.pendingApprovals.find((r) => r.requestId === reviewingApprovalId) ?? null
+        }
+        submitting={approvalSubmitting}
+        onClose={() => setReviewingApprovalId(null)}
+        onDecision={(requestId, decision) => void handleResolveMcpApproval(requestId, decision)}
+      />
+
+      <McpFirstEnableWarningModal
+        open={showMcpWarningModal}
+        submitting={mcpWarningSubmitting}
+        onCancel={() => setShowMcpWarningModal(false)}
+        onConfirmEnable={() => void handleConfirmMcpWarning()}
       />
 
       <ContextMenu

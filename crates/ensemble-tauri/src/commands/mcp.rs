@@ -1,20 +1,35 @@
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::state::AppState;
-use ensemble_mcp::{AgentActivityEvent, AgentInstallResult, McpAgentInstaller, McpServer};
-use serde::Serialize;
-use tauri::State;
+use ensemble_mcp::{
+    ActiveGrantInfo, AgentActivityEvent, AgentInstallResult, ApprovalDecision, McpAccessMode,
+    McpAgentInstaller, McpAgentSession, McpSecurityConfig, McpServer, McpTestResult,
+    PendingApprovalRequest,
+};
+use ensemble_theme::{AppSettings, McpAccessMode as ThemeMcpAccessMode, ThemeManager};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatusDto {
     pub running: bool,
+    pub allow_mcp_access: bool,
+    pub warning_acknowledged: bool,
+    pub access_mode: McpAccessMode,
+    pub allow_disk_reload: bool,
+    pub require_chapter_revision: bool,
+    pub http_enabled: bool,
     pub port: u16,
     pub endpoint: String,
+    pub ipc_path: String,
     pub connected_clients: usize,
+    pub connected_agents: Vec<McpAgentSession>,
+    pub active_grants: Vec<ActiveGrantInfo>,
+    pub pending_approvals: Vec<PendingApprovalRequest>,
     pub discovery_file_path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentActivityDto {
     pub id: String,
@@ -24,50 +39,102 @@ pub struct AgentActivityDto {
     pub timestamp: String,
 }
 
+impl From<AgentActivityEvent> for AgentActivityDto {
+    fn from(ev: AgentActivityEvent) -> Self {
+        Self::from(&ev)
+    }
+}
+
 impl From<&AgentActivityEvent> for AgentActivityDto {
     fn from(ev: &AgentActivityEvent) -> Self {
-        let action = if ev.category.trim().is_empty() {
-            ev.event_type.as_str().to_string()
-        } else {
-            ev.category.clone()
-        };
-        let summary = if ev.summary.trim().is_empty() {
-            ev.details.clone()
-        } else {
-            ev.summary.clone()
-        };
         Self {
             id: ev.id.clone(),
             agent_name: ev.agent_name.clone(),
-            action,
-            summary,
+            action: ev.category.clone(),
+            summary: ev.summary.clone(),
             timestamp: ev.timestamp.to_rfc3339(),
         }
     }
 }
 
-fn build_mcp_status(state: &AppState) -> McpStatusDto {
-    let running = state.mcp_server.is_running();
-    let actual = state.mcp_server.actual_port();
-    let port = if running && actual > 0 {
-        actual
-    } else {
-        state.mcp_port
-    };
-    let live_url = state.mcp_server.url();
-    let endpoint = if live_url.is_empty() {
-        format!("ws://127.0.0.1:{}", port)
-    } else {
-        live_url
-    };
+pub(crate) fn theme_mode_to_mcp(mode: ThemeMcpAccessMode) -> McpAccessMode {
+    match mode {
+        ThemeMcpAccessMode::AskBeforeWrite => McpAccessMode::AskBeforeWrite,
+        ThemeMcpAccessMode::AlwaysAllow => McpAccessMode::AlwaysAllow,
+        ThemeMcpAccessMode::ReadOnly => McpAccessMode::ReadOnly,
+    }
+}
 
+pub(crate) fn mcp_mode_to_theme(mode: McpAccessMode) -> ThemeMcpAccessMode {
+    match mode {
+        McpAccessMode::AskBeforeWrite => ThemeMcpAccessMode::AskBeforeWrite,
+        McpAccessMode::AlwaysAllow => ThemeMcpAccessMode::AlwaysAllow,
+        McpAccessMode::ReadOnly => ThemeMcpAccessMode::ReadOnly,
+    }
+}
+
+pub(crate) fn security_config_from_settings(s: &AppSettings) -> McpSecurityConfig {
+    McpSecurityConfig {
+        allow_mcp_access: s.allow_mcp_access,
+        access_mode: theme_mode_to_mcp(s.mcp_access_mode),
+        allow_disk_reload: s.mcp_allow_disk_reload,
+        require_chapter_revision: s.mcp_require_chapter_revision,
+        http_enabled: s.allow_mcp_access && s.mcp_http_enabled,
+    }
+}
+
+pub(crate) fn build_mcp_status(state: &AppState) -> McpStatusDto {
+    let sec_cfg = state.handler.security().config();
+    let http_enabled = state.mcp_server.is_http_enabled();
+    let warning_acknowledged = ThemeManager::instance().settings().mcp_warning_acknowledged;
     McpStatusDto {
-        running,
-        port,
-        endpoint,
-        connected_clients: state.mcp_server.connected_client_count(),
+        running: state.mcp_server.is_running(),
+        allow_mcp_access: sec_cfg.allow_mcp_access,
+        warning_acknowledged,
+        access_mode: sec_cfg.access_mode,
+        allow_disk_reload: sec_cfg.allow_disk_reload,
+        require_chapter_revision: sec_cfg.require_chapter_revision,
+        http_enabled,
+        port: state.mcp_server.actual_port(),
+        endpoint: if http_enabled {
+            state.mcp_server.url()
+        } else {
+            String::new()
+        },
+        ipc_path: state.mcp_server.ipc_path(),
+        connected_clients: state.handler.connected_client_count(),
+        connected_agents: state.handler.connected_agents(),
+        active_grants: state.handler.active_grants(),
+        pending_approvals: state.handler.pending_approvals(),
         discovery_file_path: McpServer::discovery_file_path(),
     }
+}
+
+pub(crate) fn emit_mcp_status_changed(state: &AppState, app_handle: &AppHandle) {
+    let _ = app_handle.emit("mcp-status-changed", build_mcp_status(state));
+}
+
+pub(crate) fn sync_mcp_runtime_from_settings(
+    state: &AppState,
+    app_handle: &AppHandle,
+    s: &AppSettings,
+) {
+    let cfg = security_config_from_settings(s);
+    state.handler.update_security_config(cfg.clone());
+    if cfg.allow_mcp_access {
+        if !state.mcp_server.is_running() {
+            let _ = state
+                .mcp_server
+                .start_with_options(state.mcp_port, cfg.http_enabled);
+        } else {
+            let _ = state
+                .mcp_server
+                .set_http_enabled(cfg.http_enabled, state.mcp_port);
+        }
+    } else if state.mcp_server.is_running() {
+        state.mcp_server.stop();
+    }
+    emit_mcp_status_changed(state, app_handle);
 }
 
 #[tauri::command]
@@ -76,32 +143,103 @@ pub fn get_mcp_status(state: State<'_, AppState>) -> AppResult<McpStatusDto> {
 }
 
 #[tauri::command]
-pub fn set_mcp_enabled(enabled: bool, state: State<'_, AppState>) -> AppResult<McpStatusDto> {
-    if enabled {
-        if !state.mcp_server.is_running() && !state.mcp_server.start(state.mcp_port) {
-            return Err(AppError::Network(
-                "Failed to start embedded MCP WebSocket server".to_string(),
-            ));
-        }
-    } else if state.mcp_server.is_running() {
-        state.mcp_server.stop();
-    }
+pub fn set_mcp_enabled(
+    enabled: bool,
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<McpStatusDto> {
+    let updated_settings = {
+        let mut tm = ThemeManager::instance();
+        tm.update_settings(|s| {
+            s.allow_mcp_access = enabled;
+            s.mcp_enabled = enabled;
+        });
+        tm.settings().clone()
+    };
 
+    sync_mcp_runtime_from_settings(&state, &app_handle, &updated_settings);
+    Ok(build_mcp_status(&state))
+}
+
+#[tauri::command]
+pub fn acknowledge_mcp_warning(
+    enable_mcp: bool,
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<McpStatusDto> {
+    let updated_settings = {
+        let mut tm = ThemeManager::instance();
+        tm.update_settings(|s| {
+            s.mcp_warning_acknowledged = true;
+            s.allow_mcp_access = enable_mcp;
+            s.mcp_enabled = enable_mcp;
+        });
+        tm.settings().clone()
+    };
+
+    sync_mcp_runtime_from_settings(&state, &app_handle, &updated_settings);
+    Ok(build_mcp_status(&state))
+}
+
+#[tauri::command]
+pub fn test_mcp_connection(state: State<'_, AppState>) -> AppResult<McpTestResult> {
+    Ok(state.mcp_server.test_connection())
+}
+
+#[tauri::command]
+pub fn resolve_mcp_approval(
+    request_id: String,
+    decision: ApprovalDecision,
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<McpStatusDto> {
+    state.handler.resolve_approval(&request_id, decision);
+    emit_mcp_status_changed(&state, &app_handle);
+    Ok(build_mcp_status(&state))
+}
+
+#[tauri::command]
+pub fn revoke_mcp_grants(
+    grant_id: Option<String>,
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> AppResult<McpStatusDto> {
+    if let Some(id) = grant_id.filter(|v| !v.trim().is_empty()) {
+        state.handler.revoke_grant(id.trim());
+    } else {
+        state.handler.revoke_all_grants();
+    }
+    emit_mcp_status_changed(&state, &app_handle);
     Ok(build_mcp_status(&state))
 }
 
 #[tauri::command]
 pub fn install_mcp_agent_configs(state: State<'_, AppState>) -> AppResult<AgentInstallResult> {
-    let port = if state.mcp_server.is_running() && state.mcp_server.actual_port() > 0 {
-        state.mcp_server.actual_port()
-    } else {
-        state.mcp_port
-    };
-    Ok(McpAgentInstaller::install_all("", port))
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let port = state.mcp_server.actual_port();
+    Ok(McpAgentInstaller::install_all(&exe, port))
 }
 
 #[tauri::command]
 pub fn list_agent_activity(state: State<'_, AppState>) -> AppResult<Vec<AgentActivityDto>> {
-    let events = state.handler.activity_events();
-    Ok(events.iter().rev().map(AgentActivityDto::from).collect())
+    let ws_arc = state.handler.workspace();
+    let ws = ws_arc.lock();
+    let mut items: Vec<AgentActivityDto> = ws
+        .activity_events
+        .iter()
+        .rev()
+        .take(50)
+        .map(|ev| AgentActivityDto {
+            id: ev.id.clone(),
+            agent_name: ev.agent_name.clone(),
+            action: ev.category.clone(),
+            summary: ev.summary.clone(),
+            timestamp: ev.timestamp.to_rfc3339(),
+        })
+        .collect();
+    items.reverse();
+    Ok(items)
 }

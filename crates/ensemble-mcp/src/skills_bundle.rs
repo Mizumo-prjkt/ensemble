@@ -1,0 +1,107 @@
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BundledSkill {
+    pub slug: &'static str,
+    pub uri: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub markdown: &'static str,
+}
+
+pub const AGY_PLUGIN_MANIFEST_JSON: &str =
+    include_str!("../../../resources/agent-kit/agy-plugin/plugin.json");
+pub const AGY_PLUGIN_README_MD: &str =
+    include_str!("../../../resources/agent-kit/agy-plugin/README.md");
+
+pub const BUNDLED_SKILLS: &[BundledSkill] = &[
+    BundledSkill {
+        slug: "ensemble-studio",
+        uri: "ensemble://guide/studio",
+        title: "Ensemble Studio Core Co-Authoring Guide",
+        description: "Core MCP workflow, live-state querying over harness memory, voice preservation, approval batching, AO3 #workskin HTML, and continuity guardrails.",
+        markdown: include_str!("../../../resources/agent-kit/skills/ensemble-studio/SKILL.md"),
+    },
+    BundledSkill {
+        slug: "ensemble-canon-research",
+        uri: "ensemble://guide/canon-research",
+        title: "Canon Research, Crossovers & OC Integration",
+        description: "Official canon guidelines, browser-first anti-bot research, niche fandom collaboration, and tagging [Verified Canon] vs [AU / Twist Divergence].",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-canon-research/SKILL.md"
+        ),
+    },
+    BundledSkill {
+        slug: "ensemble-crackfic-oneshot",
+        uri: "ensemble://guide/crackfic-oneshot",
+        title: "Unhinged Comedy & Oneshot Stupidity Craft",
+        description: "Crackfic and unhinged oneshot assistance focused on comedic timing, grammar, dialogue structure, and AO3 formatting.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-crackfic-oneshot/SKILL.md"
+        ),
+    },
+    BundledSkill {
+        slug: "ensemble-original-worldbuilding",
+        uri: "ensemble://guide/original-worldbuilding",
+        title: "Original Fiction Worldbuilding & Immersion",
+        description: "Original worldbuilding persisted to .grph Lore Graph and Lore Database, with multi-sided plausibility instead of author-centric preachiness.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-original-worldbuilding/SKILL.md"
+        ),
+    },
+    BundledSkill {
+        slug: "ensemble-mature-content",
+        uri: "ensemble://guide/mature-content",
+        title: "Dark, Mature & Dead Dove Fiction Guide",
+        description: "Non-judgmental AO3 tagging, strictly fictional boundaries, cloud provider ToS warnings, and offline local AI model guidance.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-mature-content/SKILL.md"
+        ),
+    },
+];
+
+pub fn find_skill_by_uri(uri: &str) -> Option<&'static BundledSkill> {
+    BUNDLED_SKILLS.iter().find(|s| s.uri == uri)
+}
+
+pub fn compiled_legacy_guide_markdown() -> String {
+    let mut out = String::from(
+        "# Ensemble Co-Authoring & Agentic Guide\n\n\
+        Use Ensemble's live MCP tools (`get_project_summary`, `get_chapter`, `get_lore_data`) as your source of truth instead of relying solely on harness memory.\n\n",
+    );
+    for skill in BUNDLED_SKILLS {
+        out.push_str("---\n\n");
+        let body = strip_frontmatter(skill.markdown);
+        out.push_str(body.trim());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+pub fn extract_skills_to_root(skills_root: &Path) -> Result<Vec<String>, String> {
+    fs::create_dir_all(skills_root)
+        .map_err(|e| format!("Failed creating {}: {}", skills_root.display(), e))?;
+
+    let mut written = Vec::with_capacity(BUNDLED_SKILLS.len());
+    for skill in BUNDLED_SKILLS {
+        let dir = skills_root.join(skill.slug);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed creating {}: {}", dir.display(), e))?;
+        let dest = dir.join("SKILL.md");
+        fs::write(&dest, skill.markdown)
+            .map_err(|e| format!("Failed writing {}: {}", dest.display(), e))?;
+        written.push(dest.to_string_lossy().to_string());
+    }
+    Ok(written)
+}
+
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---\n") {
+        if let Some(close_idx) = after_open.find("\n---\n") {
+            return &after_open[(close_idx + 5)..];
+        }
+    }
+    raw
+}

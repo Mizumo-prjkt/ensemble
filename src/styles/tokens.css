@@ -47,6 +47,7 @@
   --color-accent-on-tonal: #ffdad8;
   --color-border-subtle: #363032;
   --color-border-outline: #786e71;
+  --color-border-outline-elevated: #8f8588;
   --color-focus-ring: #f07a7a;
   --color-status-success: #6ee7a0;
   --color-status-warning: #fbbf4d;
@@ -70,6 +71,7 @@
   --color-accent-on-tonal: #6e0b0b;
   --color-border-subtle: #ddd3cb;
   --color-border-outline: #7a6f72;
+  --color-border-outline-elevated: #7a6f72;
   --color-focus-ring: #990000;
   --color-status-success: #157347;
   --color-status-warning: #925400;
@@ -93,6 +95,7 @@
   --color-accent-on-tonal: #ffdad8;
   --color-border-subtle: #282428;
   --color-border-outline: #786e71;
+  --color-border-outline-elevated: #8f8588;
   --color-focus-ring: #f07a7a;
   --color-status-success: #6ee7a0;
   --color-status-warning: #fbbf4d;

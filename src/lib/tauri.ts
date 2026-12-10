@@ -14,12 +14,15 @@ import type {
   Ao3WorkSkinDto,
   Ao3WorkSummaryDto,
   AppSettingsDto,
+  ApprovalDecision,
   CssLintResponseDto,
   DeletedChapterRestoreDto,
   HelpTopicDto,
   HtmlLintResponseDto,
   LoreWorkspaceDto,
   McpStatusDto,
+  McpTestResultDto,
+  PendingApprovalRequestDto,
   PluginExecutionResultDto,
   PluginInfoDto,
   PluginInstallProgressEvent,
@@ -118,9 +121,15 @@ const browserFallbackState: {
     highlightErrors: true,
     hoverErrorDetails: true,
     mimicAo3Body: true,
-    allowMcpAccess: true,
+    allowMcpAccess: false,
     allowApiAccess: false,
     localLlmsMcpEnabled: false,
+    mcpEnabled: false,
+    mcpWarningAcknowledged: false,
+    mcpAccessMode: "ask-before-write",
+    mcpAllowDiskReload: false,
+    mcpRequireChapterRevision: false,
+    mcpHttpEnabled: false,
     proseFont: "Literata",
     codeFont: "IBM Plex Mono",
     proseFontSize: 16,
@@ -169,9 +178,15 @@ const browserFallbackState: {
       highlightErrors: true,
       hoverErrorDetails: true,
       mimicAo3Body: true,
-      allowMcpAccess: true,
+      allowMcpAccess: false,
       allowApiAccess: false,
       localLlmsMcpEnabled: false,
+      mcpEnabled: false,
+      mcpWarningAcknowledged: false,
+      mcpAccessMode: "ask-before-write",
+      mcpAllowDiskReload: false,
+      mcpRequireChapterRevision: false,
+      mcpHttpEnabled: false,
       proseFont: "Literata",
       codeFont: "IBM Plex Mono",
       proseFontSize: 16,
@@ -270,7 +285,7 @@ const browserFallbackState: {
       installed: false,
     },
   ],
-  mcpRunning: true,
+  mcpRunning: false,
   lore: {
     entities: [
       {
@@ -1470,24 +1485,98 @@ export const api = {
 
   async getMcpStatus(): Promise<McpStatusDto> {
     if (isTauriRuntime()) return invoke("get_mcp_status");
+    const s = browserFallbackState.settings;
     return {
-      running: browserFallbackState.mcpRunning,
-      port: 26303,
-      endpoint: "ws://127.0.0.1:26303",
+      running: browserFallbackState.mcpRunning && s.allowMcpAccess,
+      allowMcpAccess: s.allowMcpAccess,
+      warningAcknowledged: s.mcpWarningAcknowledged,
+      accessMode: s.mcpAccessMode,
+      allowDiskReload: s.mcpAllowDiskReload,
+      requireChapterRevision: s.mcpRequireChapterRevision,
+      httpEnabled: s.allowMcpAccess && s.mcpHttpEnabled,
+      port: s.mcpHttpEnabled ? 26303 : 0,
+      endpoint: s.allowMcpAccess && s.mcpHttpEnabled ? "http://127.0.0.1:26303/mcp" : "",
+      ipcPath: "~/.config/Ensemble/mcp.sock",
       connectedClients: 0,
-      discoveryFilePath: "~/.config/ensemble/mcp_discovery.json",
+      connectedAgents: [],
+      activeGrants: [],
+      pendingApprovals: [],
+      discoveryFilePath: "~/.config/Ensemble/mcp.json",
     };
   },
 
   async setMcpEnabled(enabled: boolean): Promise<McpStatusDto> {
     if (isTauriRuntime()) return invoke("set_mcp_enabled", { enabled });
     browserFallbackState.mcpRunning = enabled;
+    browserFallbackState.settings.allowMcpAccess = enabled;
+    browserFallbackState.settings.mcpEnabled = enabled;
+    browserFallbackState.themeState.settings.allowMcpAccess = enabled;
+    browserFallbackState.themeState.settings.mcpEnabled = enabled;
     return api.getMcpStatus();
   },
 
-  async installMcpAgentConfigs(): Promise<{ updatedConfigs: string[]; installedManuals: string[]; errors: string[] }> {
+  async acknowledgeMcpWarning(enableMcp: boolean): Promise<McpStatusDto> {
+    if (isTauriRuntime()) return invoke("acknowledge_mcp_warning", { enableMcp });
+    browserFallbackState.mcpRunning = enableMcp;
+    browserFallbackState.settings.mcpWarningAcknowledged = true;
+    browserFallbackState.settings.allowMcpAccess = enableMcp;
+    browserFallbackState.settings.mcpEnabled = enableMcp;
+    browserFallbackState.themeState.settings.mcpWarningAcknowledged = true;
+    browserFallbackState.themeState.settings.allowMcpAccess = enableMcp;
+    browserFallbackState.themeState.settings.mcpEnabled = enableMcp;
+    return api.getMcpStatus();
+  },
+
+  async testMcpConnection(): Promise<McpTestResultDto> {
+    if (isTauriRuntime()) return invoke("test_mcp_connection");
+    const st = await api.getMcpStatus();
+    return {
+      success: st.running,
+      serverRunning: st.running,
+      ipcReachable: st.running,
+      loopbackReachable: st.httpEnabled,
+      httpEnabled: st.httpEnabled,
+      httpAuthEnforced: true,
+      discoveryFileExists: true,
+      ipcPath: st.ipcPath,
+      port: st.port,
+      url: st.endpoint,
+      discoveryPath: st.discoveryFilePath,
+      latencyMs: 2,
+      statusMessage: st.running
+        ? st.httpEnabled
+          ? "Local IPC and Bearer-protected Streamable HTTP reachable."
+          : "Local OS IPC endpoint reachable (zero open TCP ports)."
+        : "MCP server is stopped.",
+      errorDetails: "",
+    };
+  },
+
+  async resolveMcpApproval(
+    requestId: string,
+    decision: ApprovalDecision,
+  ): Promise<McpStatusDto> {
+    if (isTauriRuntime()) {
+      return invoke("resolve_mcp_approval", { requestId, decision });
+    }
+    return api.getMcpStatus();
+  },
+
+  async revokeMcpGrants(grantId?: string): Promise<McpStatusDto> {
+    if (isTauriRuntime()) {
+      return invoke("revoke_mcp_grants", { grantId: grantId ?? null });
+    }
+    return api.getMcpStatus();
+  },
+
+  async installMcpAgentConfigs(): Promise<{
+    updatedConfigs: string[];
+    installedManuals: string[];
+    skippedTargets?: string[];
+    errors: string[];
+  }> {
     if (isTauriRuntime()) return invoke("install_mcp_agent_configs");
-    return { updatedConfigs: ["Local AI Agents (Preview)"], installedManuals: [], errors: [] };
+    return { updatedConfigs: ["Local AI Agents (Preview)"], installedManuals: [], skippedTargets: [], errors: [] };
   },
 
   async listAgentActivity(): Promise<AgentActivityDto[]> {
@@ -1863,9 +1952,9 @@ export const api = {
         id: "mcp-agents",
         icon: "hub",
         title: "3. Embedded MCP Server & Plugins",
-        summary: "Connecting local AI assistants via ws://127.0.0.1:26303 and running sandboxed .er plugins.",
+        summary: "Connecting local AI assistants via Local OS IPC (--mcp-bridge) and running sandboxed .er plugins.",
         contentHtml:
-          "<h2>Embedded MCP & Plugins</h2><p>Ensemble runs an embedded WebSocket MCP server at <code>ws://127.0.0.1:26303</code> and executes <code>.er</code> plugins inside a strict <code>#![forbid(unsafe_code)]</code> AST sandbox.</p>",
+          "<h2>Embedded MCP & Plugins</h2><p>Ensemble runs an embedded <code>rmcp</code> server over a private Local OS IPC socket/pipe (zero open TCP ports by default), with conditional approval prompts and an opt-in Bearer-authenticated Streamable HTTP endpoint.</p>",
       },
     ];
   },
@@ -1894,6 +1983,23 @@ export const api = {
 
   async onOpenFileRequest(cb: (path: string) => void): Promise<UnlistenFn> {
     if (isTauriRuntime()) return listen<string>("single-instance-open-file", (e) => cb(e.payload));
+    return () => {};
+  },
+
+  async onMcpStatusChanged(cb: (status: McpStatusDto) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) return listen<McpStatusDto>("mcp-status-changed", (e) => cb(e.payload));
+    return () => {};
+  },
+
+  async onMcpApprovalRequested(cb: (req: PendingApprovalRequestDto) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<PendingApprovalRequestDto>("mcp-approval-requested", (e) => cb(e.payload));
+    }
+    return () => {};
+  },
+
+  async onMcpApprovalResolved(cb: (requestId: string) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) return listen<string>("mcp-approval-resolved", (e) => cb(e.payload));
     return () => {};
   },
 };

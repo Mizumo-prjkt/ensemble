@@ -113,6 +113,10 @@ export interface ThemeTokensDto {
   elevationOverlay: string;
 }
 
+export type McpAccessMode = "ask-before-write" | "always-allow" | "read-only";
+export type ApprovalDecision = "deny" | "allow-once" | "allow-tool-10m" | "allow-session";
+export type ApprovalRiskLevel = "normal" | "destructive";
+
 export interface AppSettingsDto {
   theme: string;
   skinFlavor: string;
@@ -125,6 +129,12 @@ export interface AppSettingsDto {
   allowMcpAccess: boolean;
   allowApiAccess: boolean;
   localLlmsMcpEnabled: boolean;
+  mcpEnabled: boolean;
+  mcpWarningAcknowledged: boolean;
+  mcpAccessMode: McpAccessMode;
+  mcpAllowDiskReload: boolean;
+  mcpRequireChapterRevision: boolean;
+  mcpHttpEnabled: boolean;
   proseFont: string;
   codeFont: string;
   proseFontSize: number;
@@ -296,11 +306,78 @@ export type PluginInstallProgressEvent =
   | { event: "progress"; data: { pluginId: string; percent: number; stage: string } }
   | { event: "completed"; data: { pluginId: string; success: boolean; message: string } };
 
+export interface McpAgentSessionDto {
+  id: string;
+  name: string;
+  model: string;
+  role: string;
+  status: string;
+  transport: string;
+  connectedAt: string;
+  lastActiveAt: string;
+  toolCallCount: number;
+}
+
+export interface ActiveGrantInfoDto {
+  id: string;
+  sessionId: string;
+  agentName: string;
+  scopeKind: string;
+  toolName: string | null;
+  plainLabel: string;
+  remainingSeconds: number | null;
+}
+
+export interface PendingApprovalRequestDto {
+  requestId: string;
+  sessionId: string;
+  agentName: string;
+  agentModel: string;
+  transport: string;
+  toolName: string;
+  plainActionSummary: string;
+  targetLabel: string;
+  impactSummary: string;
+  hasUnsavedEdits: boolean;
+  riskLevel: ApprovalRiskLevel;
+  diffPreview: string;
+  rawParamsJson: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface McpTestResultDto {
+  success: boolean;
+  serverRunning: boolean;
+  ipcReachable: boolean;
+  loopbackReachable: boolean;
+  httpEnabled: boolean;
+  httpAuthEnforced: boolean;
+  discoveryFileExists: boolean;
+  ipcPath: string;
+  port: number;
+  url: string;
+  discoveryPath: string;
+  latencyMs: number;
+  statusMessage: string;
+  errorDetails: string;
+}
+
 export interface McpStatusDto {
   running: boolean;
+  allowMcpAccess: boolean;
+  warningAcknowledged: boolean;
+  accessMode: McpAccessMode;
+  allowDiskReload: boolean;
+  requireChapterRevision: boolean;
+  httpEnabled: boolean;
   port: number;
   endpoint: string;
+  ipcPath: string;
   connectedClients: number;
+  connectedAgents: McpAgentSessionDto[];
+  activeGrants: ActiveGrantInfoDto[];
+  pendingApprovals: PendingApprovalRequestDto[];
   discoveryFilePath: string;
 }
 

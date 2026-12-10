@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub const MAX_ACTIVITY_EVENTS: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentActivityType {
@@ -67,6 +69,18 @@ impl Default for AgentActivityEvent {
     }
 }
 
+/// Appends an activity event into a bounded ring buffer, keeping the newest `MAX_ACTIVITY_EVENTS`.
+pub fn push_bounded_activity(events: &mut Vec<AgentActivityEvent>, event: AgentActivityEvent) {
+    if !event.id.is_empty() && events.iter().any(|e| e.id == event.id) {
+        return;
+    }
+    events.push(event);
+    if events.len() > MAX_ACTIVITY_EVENTS {
+        let excess = events.len() - MAX_ACTIVITY_EVENTS;
+        events.drain(0..excess);
+    }
+}
+
 /// Sorts events chronologically and deduplicates by `id` (or identical timestamp + summary + category).
 pub fn sort_and_deduplicate_events(events: &mut Vec<AgentActivityEvent>) {
     events.sort_by_key(|a| a.timestamp);
@@ -84,4 +98,8 @@ pub fn sort_and_deduplicate_events(events: &mut Vec<AgentActivityEvent>) {
         );
         seen_tuples.insert(tuple_key)
     });
+    if events.len() > MAX_ACTIVITY_EVENTS {
+        let excess = events.len() - MAX_ACTIVITY_EVENTS;
+        events.drain(0..excess);
+    }
 }

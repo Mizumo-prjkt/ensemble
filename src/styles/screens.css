@@ -455,6 +455,13 @@
   min-width: 0;
 }
 
+.settings-topbar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
 .settings-topbar__titles {
   min-width: 0;
 }
@@ -654,6 +661,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-md);
 }
 
@@ -933,6 +941,100 @@
   gap: var(--space-md);
   flex-wrap: wrap;
   padding-top: var(--space-xs);
+}
+
+.settings-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 8px;
+  padding: 0;
+  border: none;
+}
+
+.settings-radio-group__legend {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.settings-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-base);
+  cursor: pointer;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.settings-radio-option:hover:not(.is-disabled) {
+  background-color: var(--color-surface-container-high);
+}
+
+.settings-radio-option.is-selected {
+  border-color: var(--color-accent-text);
+  background-color: color-mix(in srgb, var(--color-accent-tonal-bg) 42%, var(--color-surface-base));
+}
+
+.settings-radio-option.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.settings-radio-option input[type="radio"] {
+  margin-top: 2px;
+  accent-color: var(--color-accent-primary);
+  cursor: inherit;
+}
+
+.settings-radio-option__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-radio-option__title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.settings-radio-option__desc {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-text-secondary);
+}
+
+.settings-mcp-test-result {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-base);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-text-primary);
+}
+
+.settings-mcp-test-result.is-ok {
+  border-color: var(--color-status-success);
+}
+
+.settings-mcp-test-result.is-error {
+  border-color: var(--color-status-danger);
+}
+
+.settings-mcp-test-result__meta {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
 }
 
 /* Security Well */

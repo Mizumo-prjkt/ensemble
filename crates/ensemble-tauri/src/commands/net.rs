@@ -496,7 +496,7 @@ fn build_workspace_state(state: &AppState) -> WorkspaceStateDto {
         .collect();
 
     let total_words = chapters.iter().map(|c| c.word_count).sum();
-    let active_idx = ws
+    let active_idx = proj
         .active_chapter_index
         .min(proj.chapters.len().saturating_sub(1));
 

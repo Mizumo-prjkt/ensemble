@@ -167,11 +167,11 @@ pub fn get_help_topics() -> AppResult<Vec<HelpTopicDto>> {
             id: "mcp-agents".to_string(),
             icon: "hub".to_string(),
             title: "3. Embedded MCP Server & AI Agents".to_string(),
-            summary: "Local WebSocket MCP endpoint at ws://127.0.0.1:26303, --mcp-bridge, and agentic quotas.".to_string(),
+            summary: "Private Local OS IPC transport via --mcp-bridge, conditional approvals, and opt-in Streamable HTTP.".to_string(),
             content_html: format!(
                 r#"
 <h2>Embedded Model Context Protocol (MCP) Server</h2>
-<p>Ensemble hosts a local WebSocket MCP server on <code>ws://127.0.0.1:26303</code> and writes a discovery manifest to <code>{}</code>.</p>
+<p>Ensemble runs a native <code>rmcp</code> server over a private Local OS IPC socket/pipe (zero listening TCP ports by default) and writes connection metadata to <code>{}</code> (<code>0600</code>).</p>
 <pre><code>{{
   "mcpServers": {{
     "ensemble-ao3-typewriter": {{
@@ -180,7 +180,7 @@ pub fn get_help_topics() -> AppResult<Vec<HelpTopicDto>> {
     }}
   }}
 }}</code></pre>
-<p>Connected assistants can inspect project summaries, lint chapters, update Work Skin CSS, and collaborate inside quota-bounded <code>agentic-datas/</code> storage (5 MB shared, 20 MB per agent).</p>
+<p>In <strong>Settings &gt; AI Agents &amp; MCP</strong> you can switch between <strong>Ask Before Write</strong>, <strong>Always Allow</strong>, and <strong>Read-Only</strong>, toggle conditional security flags, or opt into loopback Bearer-authenticated Streamable HTTP.</p>
 "#,
                 discovery_path, app_exe
             ),

@@ -546,7 +546,6 @@ fn build_host_context(
 ) -> PluginHostContext {
     let ws_arc = state.handler.workspace();
     let ws = ws_arc.lock();
-    let active_idx = ws.active_chapter_index;
     let Some(proj) = ws.project.as_ref() else {
         return PluginHostContext {
             selected_text,
@@ -554,6 +553,7 @@ fn build_host_context(
             ..Default::default()
         };
     };
+    let active_idx = proj.active_chapter_index;
 
     let chapters: Vec<ChapterSummary> = proj
         .chapters

@@ -97,18 +97,28 @@ pub fn run() {
         std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
     }
 
+    let initial_settings = ensemble_theme::ThemeManager::instance().settings().clone();
+    let initial_cfg = commands::mcp::security_config_from_settings(&initial_settings);
     let mcp_server = Arc::new(McpServer::new());
-    let handler = McpHandler::new(&mcp_server);
+    let handler = McpHandler::new_with_config(&mcp_server, initial_cfg.clone());
 
-    if args.enable_mcp {
-        if mcp_server.start(args.mcp_port) {
-            log::info!(
-                "MCP WebSocket server listening at ws://127.0.0.1:{}",
-                mcp_server.actual_port()
-            );
+    if args.enable_mcp && initial_settings.allow_mcp_access {
+        if mcp_server.start_with_options(args.mcp_port, initial_cfg.http_enabled) {
+            log::info!("MCP Local OS IPC listening at {}", mcp_server.ipc_path());
+            if mcp_server.is_http_enabled() {
+                log::info!(
+                    "MCP opt-in Streamable HTTP listening at {}",
+                    mcp_server.url()
+                );
+            }
         } else {
-            log::warn!("Failed to bind MCP WebSocket server to port {}", args.mcp_port);
+            log::warn!(
+                "Failed to start MCP server (preferred HTTP port {})",
+                args.mcp_port
+            );
         }
+    } else {
+        log::info!("MCP server is disabled on launch (enable in Settings > AI & MCP Server)");
     }
 
     if let Some(ref path_str) = args.project_file {
@@ -141,7 +151,6 @@ pub fn run() {
     let mut single_instance = SingleInstanceManager::new();
     let allow_multiple = args.allow_multiple_instances;
     let mcp_server_for_exit = Arc::clone(&mcp_server);
-    let enable_mcp_flag = args.enable_mcp;
 
     let build_res = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -159,6 +168,40 @@ pub fn run() {
             handler.on_agent_activity(move |event| {
                 let payload = commands::mcp::AgentActivityDto::from(event);
                 let _ = activity_handle.emit("agent-activity", payload);
+            });
+
+            let status_handle = app_handle.clone();
+            handler.on_status_changed(move || {
+                let st = status_handle.state::<AppState>();
+                let _ = status_handle.emit("mcp-status-changed", commands::mcp::build_mcp_status(&st));
+            });
+
+            let grants_handle = app_handle.clone();
+            handler.on_grants_changed(move || {
+                let st = grants_handle.state::<AppState>();
+                let _ = grants_handle.emit("mcp-status-changed", commands::mcp::build_mcp_status(&st));
+            });
+
+            let req_handle = app_handle.clone();
+            handler.on_approval_requested(move |req| {
+                let _ = req_handle.emit("mcp-approval-requested", req);
+                let st = req_handle.state::<AppState>();
+                let _ = req_handle.emit("mcp-status-changed", commands::mcp::build_mcp_status(&st));
+            });
+
+            let res_handle = app_handle.clone();
+            handler.on_approval_resolved(move |request_id| {
+                let _ = res_handle.emit("mcp-approval-resolved", request_id);
+                let st = res_handle.state::<AppState>();
+                let _ = res_handle.emit("mcp-status-changed", commands::mcp::build_mcp_status(&st));
+            });
+
+            let del_handle = app_handle.clone();
+            handler.on_chapter_deleted(move |index, chapter| {
+                let st = del_handle.state::<AppState>();
+                st.deleted_chapters_undo
+                    .lock()
+                    .push(crate::state::DeletedChapterEntry { index, chapter });
             });
 
             if !allow_multiple {
@@ -230,6 +273,10 @@ pub fn run() {
             commands::plugins::set_marketplace_repo_url,
             commands::mcp::get_mcp_status,
             commands::mcp::set_mcp_enabled,
+            commands::mcp::acknowledge_mcp_warning,
+            commands::mcp::test_mcp_connection,
+            commands::mcp::resolve_mcp_approval,
+            commands::mcp::revoke_mcp_grants,
             commands::mcp::install_mcp_agent_configs,
             commands::mcp::list_agent_activity,
             commands::lore::get_lore_workspace,
@@ -273,7 +320,5 @@ pub fn run() {
         log::error!("Tauri runtime exited with error: {}", err);
     }
 
-    if enable_mcp_flag {
-        mcp_server_for_exit.stop();
-    }
+    mcp_server_for_exit.stop();
 }
