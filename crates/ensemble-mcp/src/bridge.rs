@@ -3,8 +3,36 @@ use crate::tools::get_mcp_all_tool_definitions;
 use crate::transport::ipc::{connect_ipc, default_ipc_path, IpcStream};
 use serde_json::{json, Value};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{timeout, Duration};
+
+#[derive(Default)]
+struct OfflineHandshakeCache {
+    init_request: Option<String>,
+    initialized_notification: Option<String>,
+}
+
+impl OfflineHandshakeCache {
+    fn record(&mut self, raw_json: &str) {
+        let Ok(req) = serde_json::from_str::<Value>(raw_json) else {
+            return;
+        };
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if method == "initialize" && req.get("id").is_some() {
+            self.init_request = Some(raw_json.to_string());
+            self.initialized_notification = None;
+        } else if method == "notifications/initialized" && req.get("id").is_none() {
+            self.initialized_notification = Some(raw_json.to_string());
+        }
+    }
+}
+
+fn is_initialize_request(raw_json: &str) -> bool {
+    let Ok(req) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    req.get("method").and_then(|v| v.as_str()) == Some("initialize") && req.get("id").is_some()
+}
 
 pub struct McpBridge;
 
@@ -198,21 +226,31 @@ impl McpBridge {
             }
         };
 
-        rt.block_on(Self::run_bridge_async())
+        rt.block_on(Self::run_bridge_io(tokio::io::stdin(), tokio::io::stdout()))
     }
 
-    async fn run_bridge_async() -> i32 {
-        let stdin = tokio::io::stdin();
-        let mut stdin_lines = BufReader::new(stdin).lines();
-        let mut stdout = tokio::io::stdout();
+    pub async fn run_bridge_io<R, W>(reader: R, mut writer: W) -> i32
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut stdin_lines = BufReader::new(reader).lines();
 
         let initial_ipc = Self::resolve_ipc_path();
         if let Ok(stream) = connect_ipc(&initial_ipc).await {
-            return Self::pump_persistent_ipc(&mut stdin_lines, &mut stdout, stream, None).await;
+            return Self::pump_persistent_ipc(
+                &mut stdin_lines,
+                &mut writer,
+                stream,
+                None,
+                OfflineHandshakeCache::default(),
+            )
+            .await;
         }
 
-        // Offline loop: keep answering basic discovery requests locally, and switch to
-        // a persistent IPC session the moment Ensemble becomes reachable.
+        // Offline loop: keep answering basic discovery requests locally, cache the MCP
+        // handshake, and replay it once Ensemble becomes reachable so rmcp accepts calls.
+        let mut handshake = OfflineHandshakeCache::default();
         loop {
             let line = match stdin_lines.next_line().await {
                 Ok(Some(l)) => l,
@@ -230,18 +268,26 @@ impl McpBridge {
 
             let ipc_path = Self::resolve_ipc_path();
             if let Ok(stream) = connect_ipc(&ipc_path).await {
+                let replay = if is_initialize_request(trimmed) {
+                    OfflineHandshakeCache::default()
+                } else {
+                    handshake
+                };
                 return Self::pump_persistent_ipc(
                     &mut stdin_lines,
-                    &mut stdout,
+                    &mut writer,
                     stream,
                     Some(trimmed.to_string()),
+                    replay,
                 )
                 .await;
             }
 
+            handshake.record(trimmed);
+
             if let Some(resp) = Self::handle_offline_message(trimmed) {
                 let out = format!("{}\n", resp);
-                if stdout.write_all(out.as_bytes()).await.is_err() || stdout.flush().await.is_err()
+                if writer.write_all(out.as_bytes()).await.is_err() || writer.flush().await.is_err()
                 {
                     return 1;
                 }
@@ -249,14 +295,75 @@ impl McpBridge {
         }
     }
 
-    async fn pump_persistent_ipc(
-        stdin_lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
-        stdout: &mut tokio::io::Stdout,
+    async fn pump_persistent_ipc<R, W>(
+        stdin_lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
         stream: IpcStream,
         first_line: Option<String>,
-    ) -> i32 {
+        handshake: OfflineHandshakeCache,
+    ) -> i32
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let (ipc_read, mut ipc_write) = tokio::io::split(stream);
         let mut ipc_lines = BufReader::new(ipc_read).lines();
+
+        if let Some(init_line) = handshake.init_request {
+            let expected_id = serde_json::from_str::<Value>(&init_line)
+                .ok()
+                .and_then(|v| v.get("id").cloned());
+            let payload = format!("{}\n", init_line);
+            if ipc_write.write_all(payload.as_bytes()).await.is_err()
+                || ipc_write.flush().await.is_err()
+            {
+                return 1;
+            }
+
+            // Consume and drop the duplicate initialize response so the client does not receive
+            // two responses for the same request ID, and wait until rmcp finishes initializing.
+            loop {
+                let line = match timeout(Duration::from_secs(5), ipc_lines.next_line()).await {
+                    Ok(Ok(Some(l))) => l,
+                    Ok(Ok(None)) => return 0,
+                    Ok(Err(e)) => {
+                        eprintln!("[MCP Bridge] IPC initialize replay read error: {}", e);
+                        return 1;
+                    }
+                    Err(_) => {
+                        eprintln!("[MCP Bridge] Timed out waiting for replayed initialize response");
+                        return 1;
+                    }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("id").is_some()
+                        && expected_id
+                            .as_ref()
+                            .is_none_or(|eid| val.get("id") == Some(eid))
+                    {
+                        break;
+                    }
+                }
+                let fwd = format!("{}\n", trimmed);
+                if writer.write_all(fwd.as_bytes()).await.is_err() || writer.flush().await.is_err()
+                {
+                    return 1;
+                }
+            }
+
+            if let Some(notif_line) = handshake.initialized_notification {
+                let payload = format!("{}\n", notif_line);
+                if ipc_write.write_all(payload.as_bytes()).await.is_err()
+                    || ipc_write.flush().await.is_err()
+                {
+                    return 1;
+                }
+            }
+        }
 
         if let Some(line) = first_line {
             let payload = format!("{}\n", line);
@@ -298,8 +405,8 @@ impl McpBridge {
                                 continue;
                             }
                             let payload = format!("{}\n", trimmed);
-                            if stdout.write_all(payload.as_bytes()).await.is_err()
-                                || stdout.flush().await.is_err()
+                            if writer.write_all(payload.as_bytes()).await.is_err()
+                                || writer.flush().await.is_err()
                             {
                                 return 1;
                             }
