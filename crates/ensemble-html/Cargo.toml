@@ -9,7 +9,6 @@ ensemble-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
-scraper.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
 once_cell.workspace = true

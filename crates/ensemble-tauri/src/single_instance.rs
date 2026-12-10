@@ -230,7 +230,7 @@ impl SingleInstanceManager {
     }
 
     fn try_notify_running_instance(
-        sock_path: &str,
+        #[cfg_attr(not(unix), allow(unused_variables))] sock_path: &str,
         tcp_port: u16,
         file_path_to_open: &str,
     ) -> Option<bool> {

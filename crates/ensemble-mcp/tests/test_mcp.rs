@@ -55,18 +55,20 @@ impl TestEnv {
         let temp = TempDir::new().expect("tempdir");
         let cfg = temp.path().join("config");
         let home = temp.path().join("home");
+        let appdata = home.join("AppData/Roaming");
         fs::create_dir_all(&cfg).expect("cfg dir");
         fs::create_dir_all(&home).expect("home dir");
-        let ipc_path = temp.path().join("mcp.sock");
+        fs::create_dir_all(&appdata).expect("appdata dir");
 
-        let ipc_str = ipc_path.to_string_lossy().to_string();
         let cfg_str = cfg.to_string_lossy().to_string();
         let home_str = home.to_string_lossy().to_string();
+        let appdata_str = appdata.to_string_lossy().to_string();
 
         let env_guard = EnvVarGuard::set(&[
             ("ENSEMBLE_MCP_CONFIG_DIR", &cfg_str),
-            ("ENSEMBLE_MCP_IPC_PATH", &ipc_str),
+            ("ENSEMBLE_MCP_IPC_PATH", ""),
             ("HOME", &home_str),
+            ("APPDATA", &appdata_str),
         ]);
 
         Self {
@@ -958,7 +960,9 @@ fn test_installer_unified_key_and_harness_detection() {
 
     assert_eq!(BUNDLED_SKILLS.len(), 5);
     for skill in BUNDLED_SKILLS {
-        assert!(skill.markdown.starts_with("---\n"));
+        assert!(
+            skill.markdown.starts_with("---\n") || skill.markdown.starts_with("---\r\n")
+        );
         assert!(!skill.markdown.contains('—'));
     }
 

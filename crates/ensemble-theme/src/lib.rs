@@ -5,6 +5,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,11 +483,11 @@ impl ThemeManager {
     }
 
     pub fn rescan_wallpaper_color(&mut self) {
-        let mut raw_path = String::new();
-        let mut source = String::new();
-
         #[cfg(target_os = "linux")]
-        {
+        let (raw_path, source) = {
+            let mut raw_path = String::new();
+            let mut source = String::new();
+
             if let Ok(output) = Command::new("qdbus6")
                 .args([
                     "org.kde.plasmashell",
@@ -546,7 +547,12 @@ impl ThemeManager {
                     }
                 }
             }
-        }
+
+            (raw_path, source)
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let (raw_path, source) = (String::new(), String::new());
 
         let cleaned = raw_path
             .trim_matches(|c| c == '\'' || c == '"' || c == ' ')

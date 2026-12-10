@@ -3,6 +3,8 @@ name = "ensemble-tauri"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 default-run = "ensemble"
 
 [lib]
@@ -39,5 +41,4 @@ parking_lot.workspace = true
 sysinfo.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-interprocess.workspace = true
 url.workspace = true

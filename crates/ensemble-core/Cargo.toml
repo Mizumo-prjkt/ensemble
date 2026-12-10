@@ -26,7 +26,6 @@ regex.workspace = true
 dirs.workspace = true
 sysinfo.workspace = true
 parking_lot.workspace = true
-thiserror.workspace = true
 log.workspace = true
 once_cell.workspace = true
 

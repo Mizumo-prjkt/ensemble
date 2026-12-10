@@ -98,6 +98,11 @@ pub fn extract_skills_to_root(skills_root: &Path) -> Result<Vec<String>, String>
 
 fn strip_frontmatter(raw: &str) -> &str {
     let trimmed = raw.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---\r\n") {
+        if let Some(close_idx) = after_open.find("\r\n---\r\n") {
+            return &after_open[(close_idx + 7)..];
+        }
+    }
     if let Some(after_open) = trimmed.strip_prefix("---\n") {
         if let Some(close_idx) = after_open.find("\n---\n") {
             return &after_open[(close_idx + 5)..];

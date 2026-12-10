@@ -847,23 +847,40 @@ impl McpServer {
                     let ipc_handler = Arc::clone(&handler_for_thread);
                     let ipc_path_clone = ipc_for_thread.clone();
 
-                    // Bind IPC inside task and signal readiness after socket directory check
-                    let (ipc_ready_tx, ipc_ready_rx) = tokio::sync::oneshot::channel();
+                    // Bind IPC inside task and wait for listener bind/creation result
+                    let (ipc_ready_tx, ipc_ready_rx) =
+                        tokio::sync::oneshot::channel::<Result<(), String>>();
                     let ipc_task = tokio::spawn(async move {
-                        let _ = ipc_ready_tx.send(());
                         if let Err(e) =
-                            ipc::serve_ipc(ipc_handler, ipc_path_clone, ipc_ct).await
+                            ipc::serve_ipc(ipc_handler, ipc_path_clone, ipc_ct, Some(ipc_ready_tx))
+                                .await
                         {
                             log::warn!("MCP IPC listener exited: {}", e);
                         }
                     });
-                    let _ = ipc_ready_rx.await;
-                    // Give UnixListener::bind a tiny moment to bind before signalling callers
-                    for _ in 0..20 {
-                        if ipc::connect_ipc(&ipc_for_thread).await.is_ok() {
-                            break;
+                    match ipc_ready_rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let _ = ready_tx.send(Err(e));
+                            thread_ct.cancel();
+                            if let Some(ht) = http_task {
+                                let _ = tokio::join!(ipc_task, ht);
+                            } else {
+                                let _ = ipc_task.await;
+                            }
+                            return;
                         }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Err(_) => {
+                            let _ = ready_tx
+                                .send(Err("MCP IPC task terminated before signaling readiness.".to_string()));
+                            thread_ct.cancel();
+                            if let Some(ht) = http_task {
+                                let _ = tokio::join!(ipc_task, ht);
+                            } else {
+                                let _ = ipc_task.await;
+                            }
+                            return;
+                        }
                     }
 
                     {
