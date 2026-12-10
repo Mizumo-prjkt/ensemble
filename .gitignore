@@ -14,7 +14,7 @@ compile_commands.json
 .cache/
 build-win/
 __pycache__/
-tools/
+/tools/
 *.AppImage
 dist/
 target/

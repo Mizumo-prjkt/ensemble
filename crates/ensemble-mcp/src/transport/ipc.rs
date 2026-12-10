@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use crate::security::ensure_secure_dir;
 use crate::server::McpHandler;
+#[cfg(unix)]
 use ensemble_core::AppPaths;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
