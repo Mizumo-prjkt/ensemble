@@ -8,7 +8,8 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -263,15 +264,17 @@ impl EnsembleMcpService {
         };
 
         let norm_key = normalize_agentic_filename(file);
+        if norm_key.is_empty() {
+            return err_text("Invalid or empty relative path for shared data file.");
+        }
         let content = proj
             .agentic_data
             .shared_file(&norm_key)
-            .or_else(|| proj.agentic_data.shared_file(file))
             .map(|b| String::from_utf8_lossy(b).to_string())
             .unwrap_or_default();
 
         ok_json(json!({
-            "file": file,
+            "file": norm_key,
             "content": content,
             "length": content.len(),
             "isEmpty": content.trim().is_empty()
@@ -290,7 +293,7 @@ impl EnsembleMcpService {
     async fn write_agentic_file(
         &self,
         Parameters(args): Parameters<WriteAgenticFileArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let file = args.file.trim().to_string();
         if file.is_empty() {
@@ -298,6 +301,9 @@ impl EnsembleMcpService {
         }
         let append = args.append.unwrap_or(false);
         let norm_key = normalize_agentic_filename(&file);
+        if norm_key.is_empty() {
+            return err_text("Invalid or empty relative path for shared data file.");
+        }
 
         {
             let ws = self.handler.workspace();
@@ -328,7 +334,7 @@ impl EnsembleMcpService {
                 diff_preview: truncate_detail(&args.content, MAX_HISTORY_DETAIL_CHARS),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -371,7 +377,7 @@ impl EnsembleMcpService {
             let summary = format!(
                 "{} agentic file '{}' ({} chars)",
                 if append { "Appended to" } else { "Updated" },
-                file,
+                norm_key,
                 len
             );
             proj.agentic_data.append_history_entry(
@@ -400,7 +406,7 @@ impl EnsembleMcpService {
 
         ok_json(json!({
             "success": true,
-            "file": file,
+            "file": norm_key,
             "length": new_len,
             "appended": append
         }))
@@ -418,7 +424,7 @@ impl EnsembleMcpService {
     async fn append_agent_history(
         &self,
         Parameters(args): Parameters<AppendAgentHistoryArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let action = args.action.trim().to_string();
         let summary = args.summary.trim().to_string();
@@ -439,7 +445,7 @@ impl EnsembleMcpService {
                 diff_preview: summary.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {

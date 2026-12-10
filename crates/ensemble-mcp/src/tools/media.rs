@@ -13,7 +13,8 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
 static RE_IMG: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)<img\b([^>]*?)/?>").expect("valid img regex"));
@@ -147,7 +148,7 @@ impl EnsembleMcpService {
     async fn insert_image_embed(
         &self,
         Parameters(args): Parameters<InsertImageEmbedArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let (block_tag, normalized_url) = match build_safe_image_embed_html(
             &args.url,
@@ -213,7 +214,7 @@ impl EnsembleMcpService {
                 diff_preview: diff_preview.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {

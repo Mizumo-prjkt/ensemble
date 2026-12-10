@@ -13,7 +13,8 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -173,7 +174,7 @@ impl EnsembleMcpService {
     async fn update_chapter_html(
         &self,
         Parameters(args): Parameters<UpdateChapterHtmlArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let should_sanitize = args.sanitize.unwrap_or(true);
         let next_html = if should_sanitize {
@@ -221,7 +222,7 @@ impl EnsembleMcpService {
                 diff_preview: diff_preview.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -320,7 +321,7 @@ impl EnsembleMcpService {
     async fn add_chapter(
         &self,
         Parameters(args): Parameters<AddChapterArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let initial_html = args
             .html
@@ -348,7 +349,7 @@ impl EnsembleMcpService {
                 diff_preview: initial_html.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -436,7 +437,7 @@ impl EnsembleMcpService {
     async fn delete_chapter(
         &self,
         Parameters(args): Parameters<DeleteChapterArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let require_rev = self.handler.security().require_chapter_revision();
         let (target_label, preview, has_unsaved) = {
@@ -482,7 +483,7 @@ impl EnsembleMcpService {
                 diff_preview: preview,
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -571,7 +572,7 @@ impl EnsembleMcpService {
     async fn reorder_chapters(
         &self,
         Parameters(args): Parameters<ReorderChaptersArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         {
             let ws = self.handler.workspace();
@@ -617,7 +618,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {

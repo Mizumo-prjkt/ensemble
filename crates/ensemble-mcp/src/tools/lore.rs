@@ -10,7 +10,8 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -220,7 +221,7 @@ impl EnsembleMcpService {
     async fn update_lore_graph(
         &self,
         Parameters(args): Parameters<UpdateLoreGraphArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         if args.dsl.trim().is_empty() {
             return err_text("Missing required 'dsl' parameter.");
@@ -259,7 +260,7 @@ impl EnsembleMcpService {
                 diff_preview: target_graph.to_dsl(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -322,7 +323,7 @@ impl EnsembleMcpService {
     async fn add_lore_node(
         &self,
         Parameters(args): Parameters<AddLoreNodeArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let id = args.id.trim().to_string();
         if id.is_empty() {
@@ -379,7 +380,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -473,7 +474,7 @@ impl EnsembleMcpService {
     async fn connect_lore_nodes(
         &self,
         Parameters(args): Parameters<ConnectLoreNodesArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let from_id = args.from_node_id.trim().to_string();
         let to_id = args.to_node_id.trim().to_string();
@@ -534,7 +535,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -589,7 +590,7 @@ impl EnsembleMcpService {
     async fn move_lore_node(
         &self,
         Parameters(args): Parameters<MoveLoreNodeArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let node_id = args.node_id.trim().to_string();
         if node_id.is_empty() {
@@ -627,7 +628,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -859,7 +860,7 @@ impl EnsembleMcpService {
     async fn manage_lore_data(
         &self,
         Parameters(args): Parameters<ManageLoreDataArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let action = args.action.trim().to_string();
         if action.is_empty() {
@@ -957,7 +958,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {

@@ -1759,3 +1759,189 @@ fn test_tool_annotations_and_lore_schema_requirements() {
 
     server.stop();
 }
+
+#[test]
+fn test_agentic_filename_echoes_cleaned_path_and_approval_emits_progress() {
+    let _guard = TEST_SERIAL_LOCK.lock();
+    let _env = TestEnv::new();
+    let _prog_guard = EnvVarGuard::set(&[("ENSEMBLE_MCP_PROGRESS_INTERVAL_MS", "25")]);
+
+    let server = McpServer::new();
+    let handler = McpHandler::new_with_config(
+        &server,
+        McpSecurityConfig {
+            allow_mcp_access: true,
+            access_mode: McpAccessMode::AskBeforeWrite,
+            ..Default::default()
+        },
+    );
+    handler.open_new_project();
+
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<PendingApprovalRequest>();
+    handler.on_approval_requested(move |req| {
+        let _ = req_tx.send(req.clone());
+    });
+
+    assert!(server.start(0));
+    let ipc_path = server.ipc_path();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let mut client = IpcTestClient::connect(&ipc_path, "TimeoutSafeClient", "1.0").await;
+
+        // 1. Write without _meta.progressToken -> uses 55s client-safe timeout (not 120s).
+        let req_id_no_prog = client.next_id;
+        client.next_id += 1;
+        client
+            .writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id_no_prog,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_agentic_file",
+                            "arguments": {
+                                "file": "../../escape.md",
+                                "content": "sanitized note"
+                            }
+                        }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write req 1");
+        client.writer.flush().await.expect("flush req 1");
+
+        let pending_short = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("pending 1 timeout")
+            .expect("pending 1");
+        let short_ttl = (pending_short.expires_at - pending_short.created_at).num_seconds();
+        assert!(
+            (50..=58).contains(&short_ttl),
+            "expected ~55s client-safe approval TTL without progressToken, got {}s",
+            short_ttl
+        );
+        assert_eq!(pending_short.target_label, "escape.md");
+        assert!(handler.resolve_approval(&pending_short.request_id, ApprovalDecision::AllowOnce));
+
+        let resp1 = loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), client.reader.next_line())
+                .await
+                .expect("resp1 timeout")
+                .expect("resp1 io")
+                .expect("resp1 eof");
+            let val: Value = serde_json::from_str(&line).expect("resp1 json");
+            if val.get("id").and_then(|v| v.as_i64()) == Some(req_id_no_prog) {
+                break val;
+            }
+        };
+        let write_payload: Value = serde_json::from_str(
+            resp1
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}"),
+        )
+        .expect("write json");
+        assert_eq!(write_payload.get("file"), Some(&json!("escape.md")));
+
+        let (read_payload, read_err) = client
+            .call_tool("read_agentic_file", json!({ "file": "../../escape.md" }))
+            .await;
+        assert!(!read_err);
+        assert_eq!(read_payload.get("file"), Some(&json!("escape.md")));
+        assert_eq!(read_payload.get("content"), Some(&json!("sanitized note")));
+
+        // 2. Write WITH _meta.progressToken -> uses 120s approval TTL and emits progress ticks.
+        let req_id_prog = client.next_id;
+        client.next_id += 1;
+        client
+            .writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id_prog,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_agentic_file",
+                            "arguments": {
+                                "file": "outline",
+                                "content": "arc notes"
+                            },
+                            "_meta": {
+                                "progressToken": "prog-approval-1"
+                            }
+                        }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write req 2");
+        client.writer.flush().await.expect("flush req 2");
+
+        let pending_long = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("pending 2 timeout")
+            .expect("pending 2");
+        let long_ttl = (pending_long.expires_at - pending_long.created_at).num_seconds();
+        assert!(
+            (115..=121).contains(&long_ttl),
+            "expected ~120s approval TTL with progressToken, got {}s",
+            long_ttl
+        );
+
+        let mut progress_ticks = Vec::new();
+        while progress_ticks.len() < 2 {
+            let line = tokio::time::timeout(Duration::from_secs(2), client.reader.next_line())
+                .await
+                .expect("progress tick timeout")
+                .expect("progress io")
+                .expect("progress eof");
+            let val: Value = serde_json::from_str(&line).expect("progress json");
+            if val.get("method").and_then(|v| v.as_str()) == Some("notifications/progress") {
+                assert_eq!(
+                    val.pointer("/params/progressToken"),
+                    Some(&json!("prog-approval-1"))
+                );
+                assert_eq!(val.pointer("/params/total"), Some(&json!(120.0)));
+                let p = val
+                    .pointer("/params/progress")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                progress_ticks.push(p);
+            }
+        }
+        assert!(
+            progress_ticks[1] > progress_ticks[0],
+            "progress values must increase: {:?}",
+            progress_ticks
+        );
+
+        assert!(handler.resolve_approval(&pending_long.request_id, ApprovalDecision::AllowOnce));
+        let resp2 = loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), client.reader.next_line())
+                .await
+                .expect("resp2 timeout")
+                .expect("resp2 io")
+                .expect("resp2 eof");
+            let val: Value = serde_json::from_str(&line).expect("resp2 json");
+            if val.get("id").and_then(|v| v.as_i64()) == Some(req_id_prog) {
+                break val;
+            }
+        };
+        assert!(resp2.pointer("/result/isError") != Some(&json!(true)));
+    });
+
+    server.stop();
+}

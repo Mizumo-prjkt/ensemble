@@ -15,7 +15,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
-use tokio_util::sync::CancellationToken;
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -169,7 +170,7 @@ impl EnsembleMcpService {
     async fn set_workskin_css(
         &self,
         Parameters(args): Parameters<SetWorkskinCssArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let diff_preview = {
             let ws = self.handler.workspace();
@@ -193,7 +194,7 @@ impl EnsembleMcpService {
                 diff_preview: diff_preview.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -374,7 +375,7 @@ impl EnsembleMcpService {
     async fn add_history_commit(
         &self,
         Parameters(args): Parameters<AddHistoryCommitArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let message = args.message.trim().to_string();
         if message.is_empty() {
@@ -394,7 +395,7 @@ impl EnsembleMcpService {
                 diff_preview: message.clone(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -492,7 +493,7 @@ impl EnsembleMcpService {
     async fn reload_project(
         &self,
         Parameters(args): Parameters<ReloadProjectArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let from_disk = args.from_disk.unwrap_or(false);
         if !from_disk {
@@ -553,7 +554,7 @@ impl EnsembleMcpService {
                 diff_preview: format!("Reload from disk: {}", path_str),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {
@@ -625,7 +626,7 @@ impl EnsembleMcpService {
     async fn update_project_metadata(
         &self,
         Parameters(args): Parameters<UpdateProjectMetadataArgs>,
-        cancel: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         {
             let ws = self.handler.workspace();
@@ -649,7 +650,7 @@ impl EnsembleMcpService {
                 diff_preview: serde_json::to_string_pretty(&raw_params).unwrap_or_default(),
                 raw_params,
             },
-            cancel,
+            context,
         )
         .await
         {

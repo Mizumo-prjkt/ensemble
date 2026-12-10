@@ -459,8 +459,8 @@ pub fn record_pre_mutation_snapshot(proj: &mut Ao3Project, actor: &str, reason: 
 }
 
 pub fn normalize_agentic_filename(file: &str) -> String {
-    let key_norm = file
-        .trim()
+    let cleaned = ensemble_core::agentic::AgenticData::sanitize_path(file.trim());
+    let key_norm = cleaned
         .trim_end_matches(".md")
         .trim_end_matches(".txt")
         .to_ascii_lowercase();
@@ -470,7 +470,7 @@ pub fn normalize_agentic_filename(file: &str) -> String {
         "outline" => "outline.md".to_string(),
         "character_notes" | "characternotes" => "character_notes.md".to_string(),
         "research" => "research.md".to_string(),
-        _ => file.trim().to_string(),
+        _ => cleaned,
     }
 }
 

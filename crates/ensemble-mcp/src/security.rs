@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 pub const TEN_MINUTE_GRANT_DURATION: Duration = Duration::from_secs(600);
 pub const MAX_PENDING_APPROVALS: usize = 16;
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const CLIENT_SAFE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(55);
+pub const APPROVAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -243,13 +245,23 @@ impl ApprovalBroker {
         spec: ApprovalPromptSpec,
         cancel_token: CancellationToken,
     ) -> Result<ApprovalDecision, String> {
+        self.request_approval_with_timeout(spec, cancel_token, APPROVAL_TIMEOUT)
+            .await
+    }
+
+    pub async fn request_approval_with_timeout(
+        &self,
+        spec: ApprovalPromptSpec,
+        cancel_token: CancellationToken,
+        timeout_duration: Duration,
+    ) -> Result<ApprovalDecision, String> {
         if let Some(_scope) = self.has_active_grant(&spec.session_id, &spec.tool_name) {
             return Ok(ApprovalDecision::AllowOnce);
         }
 
         let now_utc = Utc::now();
         let expires_utc = now_utc
-            + chrono::Duration::from_std(APPROVAL_TIMEOUT)
+            + chrono::Duration::from_std(timeout_duration)
                 .unwrap_or_else(|_| chrono::Duration::seconds(120));
         let request_id = uuid::Uuid::new_v4().to_string();
 
@@ -296,8 +308,14 @@ impl ApprovalBroker {
                 self.cleanup_pending(&request_id);
                 return Err("Request cancelled before approval.".to_string());
             }
-            _ = tokio::time::sleep(APPROVAL_TIMEOUT) => {
+            _ = tokio::time::sleep(timeout_duration) => {
                 self.cleanup_pending(&request_id);
+                if timeout_duration < APPROVAL_TIMEOUT {
+                    return Err(format!(
+                        "Timed out after {}s waiting for author approval in Ensemble (client did not provide _meta.progressToken to extend past 60s).",
+                        timeout_duration.as_secs()
+                    ));
+                }
                 return Err("Timed out waiting for author approval in Ensemble.".to_string());
             }
             res = rx => {
@@ -623,6 +641,16 @@ impl McpSecurityManager {
         prompt: ApprovalPromptSpec,
         cancel_token: CancellationToken,
     ) -> Result<(), String> {
+        self.authorize_write_with_timeout(prompt, cancel_token, APPROVAL_TIMEOUT)
+            .await
+    }
+
+    pub async fn authorize_write_with_timeout(
+        &self,
+        prompt: ApprovalPromptSpec,
+        cancel_token: CancellationToken,
+        approval_timeout: Duration,
+    ) -> Result<(), String> {
         let cfg = self.config();
         if !cfg.allow_mcp_access {
             self.audit.record(
@@ -673,7 +701,11 @@ impl McpSecurityManager {
                     &prompt.tool_name,
                     &prompt.plain_action_summary,
                 );
-                match self.broker.request_approval(prompt.clone(), cancel_token).await {
+                match self
+                    .broker
+                    .request_approval_with_timeout(prompt.clone(), cancel_token, approval_timeout)
+                    .await
+                {
                     Ok(ApprovalDecision::Deny) => {
                         self.audit.record(
                             "approval_denied",

@@ -5,12 +5,18 @@ mod media;
 mod project;
 
 use crate::activity::{AgentActivityEvent, AgentActivityType};
-use crate::security::{ApprovalPromptSpec, ApprovalRiskLevel};
+use crate::security::{
+    ApprovalPromptSpec, ApprovalRiskLevel, APPROVAL_PROGRESS_INTERVAL, APPROVAL_TIMEOUT,
+    CLIENT_SAFE_APPROVAL_TIMEOUT,
+};
 use crate::server::EnsembleMcpService;
 use chrono::Utc;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, ProgressNotificationParam, Tool};
+use rmcp::service::RequestContext;
+use rmcp::RoleServer;
 use serde_json::Value;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn ok_json(value: Value) -> CallToolResult {
@@ -41,12 +47,28 @@ pub(crate) struct WriteAuthSpec {
     pub raw_params: Value,
 }
 
+fn approval_progress_interval() -> Duration {
+    if let Ok(raw) = std::env::var("ENSEMBLE_MCP_PROGRESS_INTERVAL_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.max(10));
+        }
+    }
+    APPROVAL_PROGRESS_INTERVAL
+}
+
 pub(crate) async fn authorize_write(
     service: &EnsembleMcpService,
     spec: WriteAuthSpec,
-    cancel_token: CancellationToken,
+    context: RequestContext<RoleServer>,
 ) -> Result<(), CallToolResult> {
     let caller = service.caller_session();
+    let progress_token = context.meta.get_progress_token();
+    let approval_timeout = if progress_token.is_some() {
+        APPROVAL_TIMEOUT
+    } else {
+        CLIENT_SAFE_APPROVAL_TIMEOUT
+    };
+
     let prompt = ApprovalPromptSpec {
         session_id: service.session_id.clone(),
         agent_name: caller.name,
@@ -63,12 +85,48 @@ pub(crate) async fn authorize_write(
             .unwrap_or_else(|_| "{}".to_string()),
     };
 
-    service
+    let progress_stop = CancellationToken::new();
+    let progress_handle = progress_token.map(|token| {
+        let peer = context.peer.clone();
+        let stop = progress_stop.clone();
+        let cancel = context.ct.clone();
+        let interval_dur = approval_progress_interval();
+        let total_secs = approval_timeout.as_secs_f64();
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let mut ticker = tokio::time::interval_at(start + interval_dur, interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let elapsed = start.elapsed().as_secs_f64().max(0.01);
+                        let param = ProgressNotificationParam::new(token.clone(), elapsed)
+                            .with_total(total_secs)
+                            .with_message("Waiting for author approval in Ensemble...");
+                        if peer.notify_progress(param).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let res = service
         .handler
         .security()
-        .authorize_write(prompt, cancel_token)
+        .authorize_write_with_timeout(prompt, context.ct, approval_timeout)
         .await
-        .map_err(err_text)
+        .map_err(err_text);
+
+    progress_stop.cancel();
+    if let Some(handle) = progress_handle {
+        handle.abort();
+    }
+
+    res
 }
 
 pub(crate) fn emit_tool_activity(
