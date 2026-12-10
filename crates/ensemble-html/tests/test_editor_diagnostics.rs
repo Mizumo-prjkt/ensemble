@@ -109,6 +109,57 @@ fn test_editor_diagnostics_full_suite() {
             "Expected no issues on decimal values, got: {:?}",
             decimal_report.issues
         );
+
+        // Descendant, element, pseudo-class, grouped, and @media selectors reusing a class
+        // must never trigger false-positive duplicate selector warnings.
+        let valid_reuse_css = r#"#workskin .letter {
+    padding: 1em;
+}
+#workskin .letter .signoff {
+    text-align: right;
+}
+#workskin .letter p {
+    margin-bottom: 0.75em;
+}
+#workskin .letter:hover {
+    border-color: #990000;
+}
+#workskin .letter::after {
+    content: "";
+}
+#workskin .letter > span {
+    font-weight: bold;
+}
+#workskin .letter, #workskin .note {
+    font-family: Georgia, serif;
+}
+@media (max-width: 600px) {
+    #workskin .letter {
+        padding: 0.5em;
+    }
+}
+"#;
+        let reuse_report = CssLinter::lint_css(valid_reuse_css, None);
+        assert!(
+            reuse_report.issues.is_empty() && reuse_report.duplicates.is_empty(),
+            "Expected zero false-positive duplicate warnings for valid selector reuse, got: {:?}",
+            reuse_report.issues
+        );
+        assert!(reuse_report.class_names.contains(&"letter".to_string()));
+        assert!(reuse_report.class_names.contains(&"signoff".to_string()));
+        assert!(reuse_report.class_names.contains(&"note".to_string()));
+
+        // Combinator/whitespace-equivalent selectors targeting the exact same rule ARE duplicates.
+        let normalized_dup_css = r#"#workskin .a>.b {
+    color: red;
+}
+#workskin .a >   .b {
+    color: blue;
+}
+"#;
+        let dup_report = CssLinter::lint_css(normalized_dup_css, None);
+        assert_eq!(dup_report.duplicates, vec!["#workskin .a > .b".to_string()]);
+        assert_eq!(dup_report.issues.len(), 1);
     }
 
     // 3. Test DiffUtil safe CSS extraction with hyphenated classes & warning throttling

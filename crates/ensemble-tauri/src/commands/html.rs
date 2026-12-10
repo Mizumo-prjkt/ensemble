@@ -70,7 +70,7 @@ fn html_fix_hint(message: &str) -> String {
 
 fn css_fix_hint(message: &str) -> String {
     if message.contains("Duplicate selector") {
-        "Merge or remove duplicate selector rules so each Work Skin class has a single clear definition."
+        "Merge or remove duplicate selector rules so each selector has a single clear definition."
             .to_string()
     } else if message.contains("Unclosed CSS comment") {
         "Add a closing '*/' to terminate the CSS comment block.".to_string()

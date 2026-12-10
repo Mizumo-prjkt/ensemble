@@ -1,6 +1,6 @@
 use crate::server::McpServer;
-use crate::tools::get_mcp_all_tool_definitions;
 use crate::transport::ipc::{connect_ipc, default_ipc_path, IpcStream};
+use rmcp::model::ProtocolVersion;
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -34,7 +34,7 @@ fn is_initialize_request(raw_json: &str) -> bool {
     req.get("method").and_then(|v| v.as_str()) == Some("initialize") && req.get("id").is_some()
 }
 
-fn extract_request_id(raw_json: &str) -> Option<Value> {
+fn extract_request_id_and_method(raw_json: &str) -> Option<(Value, String)> {
     let req: Value = serde_json::from_str(raw_json).ok()?;
     let method = req.get("method").and_then(|v| v.as_str())?;
     if method.is_empty() {
@@ -44,7 +44,46 @@ fn extract_request_id(raw_json: &str) -> Option<Value> {
     if id.is_null() {
         return None;
     }
-    Some(id.clone())
+    Some((id.clone(), method.to_string()))
+}
+
+fn is_initialized_notification(raw_json: &str) -> bool {
+    let Ok(req) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    req.get("method").and_then(|v| v.as_str()) == Some("notifications/initialized")
+        && req.get("id").is_none()
+}
+
+fn negotiate_offline_protocol_version(req: &Value) -> String {
+    let requested = req
+        .pointer("/params/protocolVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !requested.is_empty()
+        && ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .any(|known| known.as_str() == requested && known.has_initialize())
+    {
+        return requested.to_string();
+    }
+    ProtocolVersion::LATEST_WITH_INITIALIZE
+        .as_str()
+        .to_string()
+}
+
+fn build_offline_tool_call_error(id: &Value, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": message
+            }],
+            "isError": true
+        }
+    })
 }
 
 enum PumpOutcome {
@@ -160,11 +199,11 @@ impl McpBridge {
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
                 "capabilities": {},
                 "clientInfo": {
                     "name": "ensemble-mcp-status",
-                    "version": "1.3.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             }
         });
@@ -352,20 +391,51 @@ impl McpBridge {
         }
     }
 
-    async fn emit_disconnected_errors<W>(writer: &mut W, in_flight_ids: &[Value]) -> bool
+    async fn emit_disconnected_errors<W>(
+        writer: &mut W,
+        in_flight_requests: &[(Value, String)],
+    ) -> bool
     where
         W: AsyncWrite + Unpin,
     {
-        for id in in_flight_ids {
-            let err_resp = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32001,
-                    "message": "Ensemble is not running or closed before completing the request. Reopen Ensemble and retry."
-                }
-            });
+        let msg = "Ensemble is not running or closed before completing the request. Reopen Ensemble and retry.";
+        for (id, method) in in_flight_requests {
+            let err_resp = if method == "tools/call" {
+                build_offline_tool_call_error(id, msg)
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": msg
+                    }
+                })
+            };
             let out = format!("{}\n", err_resp);
+            if writer.write_all(out.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn emit_list_changed_notifications<W>(writer: &mut W) -> bool
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let notifications = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/resources/list_changed"
+            }),
+        ];
+        for notif in &notifications {
+            let out = format!("{}\n", notif);
             if writer.write_all(out.as_bytes()).await.is_err() || writer.flush().await.is_err() {
                 return false;
             }
@@ -387,6 +457,8 @@ impl McpBridge {
     {
         let (ipc_read, mut ipc_write) = tokio::io::split(stream);
         let mut ipc_lines = BufReader::new(ipc_read).lines();
+        let replayed_init = replay_handshake.init_request.is_some();
+        let replayed_initialized_notif = replay_handshake.initialized_notification.is_some();
 
         if let Some(init_line) = replay_handshake.init_request {
             let expected_id = serde_json::from_str::<Value>(&init_line)
@@ -461,8 +533,10 @@ impl McpBridge {
             }
         }
 
-        let mut in_flight_ids: Vec<Value> = Vec::new();
+        let mut in_flight_requests: Vec<(Value, String)> = Vec::new();
+        let mut first_was_initialized_notif = false;
         if let Some(line) = first_line {
+            first_was_initialized_notif = is_initialized_notification(&line);
             let payload = format!("{}\n", line);
             if ipc_write.write_all(payload.as_bytes()).await.is_err()
                 || ipc_write.flush().await.is_err()
@@ -472,9 +546,15 @@ impl McpBridge {
                     retry_immediately: true,
                 };
             }
-            if let Some(id) = extract_request_id(&line) {
-                in_flight_ids.push(id);
+            if let Some(pair) = extract_request_id_and_method(&line) {
+                in_flight_requests.push(pair);
             }
+        }
+
+        if replayed_init && (replayed_initialized_notif || first_was_initialized_notif)
+            && !Self::emit_list_changed_notifications(writer).await
+        {
+            return PumpOutcome::Exit(1);
         }
 
         loop {
@@ -490,7 +570,7 @@ impl McpBridge {
                             if ipc_write.write_all(payload.as_bytes()).await.is_err()
                                 || ipc_write.flush().await.is_err()
                             {
-                                if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                                if !Self::emit_disconnected_errors(writer, &in_flight_requests).await {
                                     return PumpOutcome::Exit(1);
                                 }
                                 return PumpOutcome::IpcDisconnected {
@@ -499,8 +579,8 @@ impl McpBridge {
                                 };
                             }
                             live_handshake.record(trimmed);
-                            if let Some(id) = extract_request_id(trimmed) {
-                                in_flight_ids.push(id);
+                            if let Some(pair) = extract_request_id_and_method(trimmed) {
+                                in_flight_requests.push(pair);
                             }
                         }
                         Ok(None) => return PumpOutcome::Exit(0),
@@ -520,8 +600,8 @@ impl McpBridge {
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                                 if val.get("method").is_none() {
                                     if let Some(resp_id) = val.get("id") {
-                                        if let Some(pos) = in_flight_ids.iter().position(|id| id == resp_id) {
-                                            in_flight_ids.remove(pos);
+                                        if let Some(pos) = in_flight_requests.iter().position(|(id, _)| id == resp_id) {
+                                            in_flight_requests.remove(pos);
                                         }
                                     }
                                 }
@@ -534,7 +614,7 @@ impl McpBridge {
                             }
                         }
                         Ok(None) => {
-                            if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                            if !Self::emit_disconnected_errors(writer, &in_flight_requests).await {
                                 return PumpOutcome::Exit(1);
                             }
                             return PumpOutcome::IpcDisconnected {
@@ -544,7 +624,7 @@ impl McpBridge {
                         }
                         Err(e) => {
                             eprintln!("[MCP Bridge] IPC read error: {}", e);
-                            if !Self::emit_disconnected_errors(writer, &in_flight_ids).await {
+                            if !Self::emit_disconnected_errors(writer, &in_flight_requests).await {
                                 return PumpOutcome::Exit(1);
                             }
                             return PumpOutcome::IpcDisconnected {
@@ -563,22 +643,24 @@ impl McpBridge {
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let id = req.get("id").cloned();
 
-        id.as_ref()?;
+        let id = id?;
+        let offline_msg = "Ensemble is not running or MCP access is disabled. Launch Ensemble and enable MCP access to use live tools.";
 
         let resp = match method {
             "initialize" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": negotiate_offline_protocol_version(&req),
                     "capabilities": {
-                        "tools": {},
-                        "resources": {}
+                        "tools": { "listChanged": true },
+                        "resources": { "listChanged": true }
                     },
                     "serverInfo": {
                         "name": "ensemble-ao3-typewriter",
-                        "version": "1.3.0"
-                    }
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Ensemble AO3 writing studio MCP server. Ensemble is currently not running; launch the Ensemble desktop app and enable MCP access to activate tools and resources."
                 }
             }),
             "notifications/initialized" => return None,
@@ -591,7 +673,7 @@ impl McpBridge {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "tools": get_mcp_all_tool_definitions()
+                    "tools": []
                 }
             }),
             "resources/list" => json!({
@@ -601,12 +683,13 @@ impl McpBridge {
                     "resources": []
                 }
             }),
+            "tools/call" => build_offline_tool_call_error(&id, offline_msg),
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {
                     "code": -32001,
-                    "message": "Ensemble is not running or MCP access is disabled. Launch Ensemble and enable MCP access to use live tools."
+                    "message": offline_msg
                 }
             }),
         };

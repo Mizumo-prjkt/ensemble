@@ -4,7 +4,7 @@ use once_cell::sync::Lazy;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 static STYLE_ATTR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?i)\bstyle\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
@@ -84,6 +84,110 @@ fn build_css_selector_masked(css: &str) -> String {
 
     String::from_utf8_lossy(&masked).into_owned()
 }
+struct SelectorRuleSpan {
+    start_pos: usize,
+    length: usize,
+    normalized: String,
+}
+
+fn normalize_css_selector(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut pending_space = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if paren_depth == 0 && bracket_depth == 0 && matches!(ch, ',' | '>' | '+' | '~') {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if ch == ',' {
+                out.push(',');
+                pending_space = true;
+            } else {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(ch);
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if pending_space {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(ch);
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_top_level_rule_selectors(masked_selectors: &str) -> Vec<SelectorRuleSpan> {
+    let bytes = masked_selectors.as_bytes();
+    let mut rules = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut rule_start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if brace_depth == 0 {
+            if b == b'{' {
+                let raw_slice = &masked_selectors[rule_start..i];
+                let leading_ws = raw_slice.len() - raw_slice.trim_start().len();
+                let trailing_ws = raw_slice.len() - raw_slice.trim_end().len();
+                let start_pos = rule_start + leading_ws;
+                let end_pos = i.saturating_sub(trailing_ws);
+                if end_pos > start_pos {
+                    let trimmed = &masked_selectors[start_pos..end_pos];
+                    if !trimmed.starts_with('@') {
+                        let normalized = normalize_css_selector(trimmed);
+                        if !normalized.is_empty() {
+                            rules.push(SelectorRuleSpan {
+                                start_pos,
+                                length: end_pos - start_pos,
+                                normalized,
+                            });
+                        }
+                    }
+                }
+                brace_depth = 1;
+            } else if b == b';' || b == b'}' {
+                rule_start = i + 1;
+            }
+        } else if b == b'{' {
+            brace_depth += 1;
+        } else if b == b'}' {
+            brace_depth -= 1;
+            if brace_depth == 0 {
+                rule_start = i + 1;
+            }
+        }
+    }
+
+    rules
+}
+
 static HTML_CLASS_ATTR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"\bclass\s*=\s*["']([^"']+)["']"#).unwrap());
 
@@ -263,29 +367,30 @@ impl CssLinter {
         let mut issues: Vec<CodeDiagnosticIssue> = Vec::new();
 
         let masked_selectors = build_css_selector_masked(css);
+        let mut class_set: HashSet<String> = HashSet::new();
         for cap in CSS_CLASS_RE.captures_iter(&masked_selectors) {
-            let full = cap.get(0).unwrap();
-            let mut class_name = cap[1].to_string();
-            if let Some(colon_idx) = class_name.find(':') {
-                class_name.truncate(colon_idx);
+            let class_name = cap[1].to_string();
+            if !class_name.is_empty() && class_set.insert(class_name.clone()) {
+                class_names.push(class_name);
             }
-            if !class_name.is_empty() {
-                if class_names.contains(&class_name) {
-                    if !duplicates.contains(&class_name) {
-                        duplicates.push(class_name.clone());
-                    }
-                    issues.push(CodeDiagnosticIssue {
-                        start_pos: full.start(),
-                        length: full.len(),
-                        is_error: false,
-                        message: format!(
-                            "Duplicate selector '.{}' is declared multiple times in this Work Skin.",
-                            class_name
-                        ),
-                    });
-                } else {
-                    class_names.push(class_name);
+        }
+
+        let mut seen_selectors: HashSet<String> = HashSet::new();
+        let mut duplicate_set: HashSet<String> = HashSet::new();
+        for rule in extract_top_level_rule_selectors(&masked_selectors) {
+            if !seen_selectors.insert(rule.normalized.clone()) {
+                if duplicate_set.insert(rule.normalized.clone()) {
+                    duplicates.push(rule.normalized.clone());
                 }
+                issues.push(CodeDiagnosticIssue {
+                    start_pos: rule.start_pos,
+                    length: rule.length,
+                    is_error: false,
+                    message: format!(
+                        "Duplicate selector '{}' is declared multiple times in this Work Skin.",
+                        rule.normalized
+                    ),
+                });
             }
         }
 

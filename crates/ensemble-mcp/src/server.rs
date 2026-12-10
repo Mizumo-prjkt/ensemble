@@ -523,9 +523,12 @@ impl ServerHandler for EnsembleMcpService {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
+                .enable_resources_list_changed()
                 .build(),
         )
+        .with_protocol_version(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE)
         .with_server_info(Implementation::new(
             "ensemble-ao3-typewriter",
             env!("CARGO_PKG_VERSION"),

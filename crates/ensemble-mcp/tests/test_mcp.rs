@@ -1075,6 +1075,38 @@ fn test_guide_mcp_resources_and_bundling_via_ipc() {
     server.stop();
 }
 
+async fn read_bridge_until_id(
+    reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    target_id: i64,
+    notifications_seen: &mut Vec<String>,
+) -> Value {
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("bridge read timeout")
+            .expect("bridge read io")
+            .expect("bridge unexpected eof");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).expect("bridge json");
+        if val.get("id").is_none() {
+            if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                notifications_seen.push(method.to_string());
+            }
+            continue;
+        }
+        assert_eq!(
+            val.get("id"),
+            Some(&json!(target_id)),
+            "unexpected response id (possible leaked duplicate init?): {}",
+            val
+        );
+        return val;
+    }
+}
+
 #[test]
 fn test_bridge_replays_cached_handshake_when_app_starts_later() {
     let _guard = TEST_SERIAL_LOCK.lock();
@@ -1095,14 +1127,16 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
 
         let mut writer = BufWriter::new(c_to_b_write);
         let mut reader = BufReader::new(b_to_c_read).lines();
+        let mut notifications = Vec::new();
 
-        // 1. Bridge starts before Ensemble: offline stub answers initialize + offline call.
+        // 1. Bridge starts before Ensemble: offline stub negotiates 2025-11-25,
+        //    returns empty tool list, and returns isError=true for tools/call.
         let init_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "clientInfo": {
                     "name": "EarlyHarness",
@@ -1116,17 +1150,14 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .expect("write offline init");
         writer.flush().await.expect("flush offline init");
 
-        let init_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("offline init timeout")
-            .expect("offline init io")
-            .expect("offline init eof");
-        let init_resp: Value = serde_json::from_str(&init_line).expect("offline init json");
-        assert_eq!(init_resp.get("id"), Some(&json!(1)));
-        assert!(
-            init_resp.get("result").is_some(),
-            "offline init failed: {}",
-            init_resp
+        let init_resp = read_bridge_until_id(&mut reader, 1, &mut notifications).await;
+        assert_eq!(
+            init_resp.pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
+        assert_eq!(
+            init_resp.pointer("/result/capabilities/tools/listChanged"),
+            Some(&json!(true))
         );
 
         let notif = json!({
@@ -1139,9 +1170,32 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .expect("write offline notif");
         writer.flush().await.expect("flush offline notif");
 
-        let offline_tools_call = json!({
+        let offline_tools_list = json!({
             "jsonrpc": "2.0",
             "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        writer
+            .write_all(format!("{}\n", offline_tools_list).as_bytes())
+            .await
+            .expect("write offline tools/list");
+        writer.flush().await.expect("flush offline tools/list");
+
+        let list_resp = read_bridge_until_id(&mut reader, 2, &mut notifications).await;
+        assert_eq!(
+            list_resp
+                .pointer("/result/tools")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "offline tools/list must not mislead client with full tool list: {}",
+            list_resp
+        );
+
+        let offline_tools_call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
             "method": "tools/call",
             "params": {
                 "name": "get_project_summary",
@@ -1154,14 +1208,18 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .expect("write offline call");
         writer.flush().await.expect("flush offline call");
 
-        let err_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("offline err timeout")
-            .expect("offline err io")
-            .expect("offline err eof");
-        let err_resp: Value = serde_json::from_str(&err_line).expect("offline err json");
-        assert_eq!(err_resp.get("id"), Some(&json!(2)));
-        assert_eq!(err_resp.pointer("/error/code"), Some(&json!(-32001)));
+        let err_resp = read_bridge_until_id(&mut reader, 3, &mut notifications).await;
+        assert!(
+            err_resp.get("error").is_none(),
+            "offline tools/call must not return JSON-RPC error: {}",
+            err_resp
+        );
+        assert_eq!(err_resp.pointer("/result/isError"), Some(&json!(true)));
+        let err_text = err_resp
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(err_text.contains("not running"), "got: {}", err_text);
 
         // 2. Now launch Ensemble's MCP server while the bridge stays open.
         let server = McpServer::new();
@@ -1176,10 +1234,11 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
         handler.open_new_project();
         assert!(server.start(0));
 
-        // 3. Subsequent request must succeed via replayed handshake without leaking duplicate id=1.
+        // 3. Subsequent request must succeed via replayed handshake without leaking duplicate id=1,
+        //    and notify the harness that tools and resources lists changed.
         let live_call = json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": 4,
             "method": "tools/call",
             "params": {
                 "name": "get_project_summary",
@@ -1192,17 +1251,20 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             .expect("write live call");
         writer.flush().await.expect("flush live call");
 
-        let live_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-            .await
-            .expect("live call timeout")
-            .expect("live call io")
-            .expect("live call eof");
-        let live_resp: Value = serde_json::from_str(&live_line).expect("live call json");
-        assert_eq!(
-            live_resp.get("id"),
-            Some(&json!(3)),
-            "expected live response id=3 (must drop duplicate init id=1), got: {}",
-            live_resp
+        let live_resp = read_bridge_until_id(&mut reader, 4, &mut notifications).await;
+        assert!(
+            notifications
+                .iter()
+                .any(|m| m == "notifications/tools/list_changed"),
+            "expected notifications/tools/list_changed on reconnect, got: {:?}",
+            notifications
+        );
+        assert!(
+            notifications
+                .iter()
+                .any(|m| m == "notifications/resources/list_changed"),
+            "expected notifications/resources/list_changed on reconnect, got: {:?}",
+            notifications
         );
         assert!(
             live_resp.pointer("/result/isError") != Some(&json!(true))
@@ -1219,6 +1281,26 @@ fn test_bridge_replays_cached_handshake_when_app_starts_later() {
             "unexpected summary: {}",
             text
         );
+
+        let live_tools_list = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/list",
+            "params": {}
+        });
+        writer
+            .write_all(format!("{}\n", live_tools_list).as_bytes())
+            .await
+            .expect("write live tools/list");
+        writer.flush().await.expect("flush live tools/list");
+
+        let live_list_resp = read_bridge_until_id(&mut reader, 5, &mut notifications).await;
+        let tool_count = live_list_resp
+            .pointer("/result/tools")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert!(tool_count > 10, "expected full live tool list after start, got {}", tool_count);
 
         drop(writer);
         let code = tokio::time::timeout(Duration::from_secs(3), bridge_handle)
@@ -1250,14 +1332,15 @@ fn test_bridge_replays_init_when_app_starts_before_initialized_notification() {
 
         let mut writer = BufWriter::new(c_to_b_write);
         let mut reader = BufReader::new(b_to_c_read).lines();
+        let mut notifications = Vec::new();
 
-        // 1. Offline initialize only.
+        // 1. Offline initialize with 2026-07-28 (NO_INITIALIZE) falls back to 2025-11-25.
         let init_req = json!({
             "jsonrpc": "2.0",
             "id": 10,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2026-07-28",
                 "capabilities": {},
                 "clientInfo": {
                     "name": "RaceHarness",
@@ -1271,13 +1354,11 @@ fn test_bridge_replays_init_when_app_starts_before_initialized_notification() {
             .expect("write offline init");
         writer.flush().await.expect("flush offline init");
 
-        let init_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("offline init timeout")
-            .expect("offline init io")
-            .expect("offline init eof");
-        let init_resp: Value = serde_json::from_str(&init_line).expect("offline init json");
-        assert_eq!(init_resp.get("id"), Some(&json!(10)));
+        let init_resp = read_bridge_until_id(&mut reader, 10, &mut notifications).await;
+        assert_eq!(
+            init_resp.pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
 
         // 2. App starts before client sends notifications/initialized.
         let server = McpServer::new();
@@ -1318,13 +1399,7 @@ fn test_bridge_replays_init_when_app_starts_before_initialized_notification() {
             .expect("write live call");
         writer.flush().await.expect("flush live call");
 
-        let live_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-            .await
-            .expect("live call timeout")
-            .expect("live call io")
-            .expect("live call eof");
-        let live_resp: Value = serde_json::from_str(&live_line).expect("live call json");
-        assert_eq!(live_resp.get("id"), Some(&json!(11)), "got: {}", live_resp);
+        let live_resp = read_bridge_until_id(&mut reader, 11, &mut notifications).await;
         assert!(
             live_resp.pointer("/result/isError") != Some(&json!(true))
                 && live_resp.get("error").is_none(),
@@ -1374,6 +1449,7 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
 
         let mut writer = BufWriter::new(c_to_b_write);
         let mut reader = BufReader::new(b_to_c_read).lines();
+        let mut notifications = Vec::new();
 
         // 2. Normal initialize + notifications/initialized + live tool call on server1.
         let init_req = json!({
@@ -1381,7 +1457,7 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "clientInfo": {
                     "name": "PersistentHarness",
@@ -1395,13 +1471,11 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             .expect("write init");
         writer.flush().await.expect("flush init");
 
-        let init_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("init timeout")
-            .expect("init io")
-            .expect("init eof");
-        let init_resp: Value = serde_json::from_str(&init_line).expect("init json");
-        assert_eq!(init_resp.get("id"), Some(&json!(1)));
+        let init_resp = read_bridge_until_id(&mut reader, 1, &mut notifications).await;
+        assert_eq!(
+            init_resp.pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
 
         let notif = json!({
             "jsonrpc": "2.0",
@@ -1428,16 +1502,10 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             .expect("write call1");
         writer.flush().await.expect("flush call1");
 
-        let resp1_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("call1 timeout")
-            .expect("call1 io")
-            .expect("call1 eof");
-        let resp1: Value = serde_json::from_str(&resp1_line).expect("call1 json");
-        assert_eq!(resp1.get("id"), Some(&json!(2)));
+        let resp1 = read_bridge_until_id(&mut reader, 2, &mut notifications).await;
         assert!(resp1.get("error").is_none());
 
-        // 3. Close Ensemble (server1). Bridge must stay alive and answer offline error.
+        // 3. Close Ensemble (server1). Bridge must stay alive and return isError=true for tools/call.
         server1.stop();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1456,14 +1524,9 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             .expect("write offline call");
         writer.flush().await.expect("flush offline call");
 
-        let offline_line = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
-            .await
-            .expect("offline call timeout")
-            .expect("offline call io")
-            .expect("bridge unexpectedly exited when Ensemble closed");
-        let offline_resp: Value = serde_json::from_str(&offline_line).expect("offline json");
-        assert_eq!(offline_resp.get("id"), Some(&json!(3)));
-        assert_eq!(offline_resp.pointer("/error/code"), Some(&json!(-32001)));
+        let offline_resp = read_bridge_until_id(&mut reader, 3, &mut notifications).await;
+        assert!(offline_resp.get("error").is_none());
+        assert_eq!(offline_resp.pointer("/result/isError"), Some(&json!(true)));
 
         // 4. Reopen Ensemble (server2) and send another request without restarting bridge.
         let server2 = McpServer::new();
@@ -1493,18 +1556,7 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             .expect("write call2");
         writer.flush().await.expect("flush call2");
 
-        let resp2_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-            .await
-            .expect("call2 timeout")
-            .expect("call2 io")
-            .expect("call2 eof");
-        let resp2: Value = serde_json::from_str(&resp2_line).expect("call2 json");
-        assert_eq!(
-            resp2.get("id"),
-            Some(&json!(4)),
-            "expected live response id=4 without duplicate id=1, got: {}",
-            resp2
-        );
+        let resp2 = read_bridge_until_id(&mut reader, 4, &mut notifications).await;
         assert!(
             resp2.pointer("/result/isError") != Some(&json!(true))
                 && resp2.get("error").is_none(),
@@ -1543,13 +1595,7 @@ fn test_bridge_survives_app_close_and_reopen_cycles() {
             .expect("write call3");
         writer.flush().await.expect("flush call3");
 
-        let resp3_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-            .await
-            .expect("call3 timeout")
-            .expect("call3 io")
-            .expect("call3 eof");
-        let resp3: Value = serde_json::from_str(&resp3_line).expect("call3 json");
-        assert_eq!(resp3.get("id"), Some(&json!(5)), "got: {}", resp3);
+        let resp3 = read_bridge_until_id(&mut reader, 5, &mut notifications).await;
         assert!(
             resp3.pointer("/result/isError") != Some(&json!(true))
                 && resp3.get("error").is_none(),
