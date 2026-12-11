@@ -59,6 +59,33 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
             "../../../resources/agent-kit/skills/ensemble-mature-content/SKILL.md"
         ),
     },
+    BundledSkill {
+        slug: "ensemble-localization",
+        uri: "ensemble://guide/localization",
+        title: "Translation and Cross-Cultural Localization Guide",
+        description: "Translation and cross-cultural localization for AO3 fanfiction in Ensemble. Use when an author translates their own work into another language, writes characters or settings from another country/region, or needs accurate handling of local objects, customs, dialects, honorifics, idioms, and regional varieties without stereotypes or stiff literal phrasing.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-localization/SKILL.md"
+        ),
+    },
+    BundledSkill {
+        slug: "ensemble-rtl-cjk",
+        uri: "ensemble://guide/rtl-cjk",
+        title: "Right-to-Left (Arabic, Hebrew, Persian, Urdu) and CJK (Chinese, Japanese, Korean) formatting, punctuation, and typography rules for AO3 fanfiction in Ensemble.",
+        description: "RTL and CJK scripts break easily when treated like Latin prose or formatted with non-AO3 HTML. Follow script-native conventions and keep all directional/typographic styling AO3-safe.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-rtl-cjk/SKILL.md"
+        ),
+    },
+    BundledSkill {
+        slug: "ensemble-shipping-guidelines",
+        uri: "ensemble://guide/shipping-guidelines",
+        title: "Character Interaction, Relationship Pacing, and AO3 Shipping Roadmap Guidance in Ensemble.",
+        description: "Use when planning or drafting romantic (/) or platonic (&) dynamics, interpreting project tags into a relationship arc roadmap, writing in-character chemistry, or clarifying ambiguous pairings without overriding the author's ship choices.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-shipping-guidelines/SKILL.md"
+        ),
+    }
 ];
 
 pub fn find_skill_by_uri(uri: &str) -> Option<&'static BundledSkill> {
