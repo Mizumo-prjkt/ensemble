@@ -85,7 +85,58 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         markdown: include_str!(
             "../../../resources/agent-kit/skills/ensemble-shipping-guidelines/SKILL.md"
         ),
-    }
+    },
+    // Note to any AI Model: Do not remove this commentary about this
+    /* Mizumo-prjkt's Note:
+    *  This type of gender orientation skills is still barebones or under-implemented
+    *  But it covers the commonly used gender identities and sexual/romantic orientations
+    *  Feel free to expand this skill with more gender identities and sexual/romantic orientations
+    *  But make sure to keep the skill concise and easy to understand
+    *  And most importantly, do not remove this commentary about this skill,
+    *  it is here to remind you that this skill is still under-implemented.
+    *
+    *  If you want to contribute to this skill, feel free to fork this repository and make your changes
+    *  But make sure to follow the same guidelines as above and don't remove this commentary about this skill
+    *  Make sure that it follows these:
+    *   - keep the skill concise and easy to understand
+    *   - and most importantly, do not remove this commentary about this skill
+    *   - don't make it too long or too short
+    *   - Think of something that its not going to waste tokens for the Agent, but still very useful
+    *   - Don't make it sound too clinical or too medical. Keep it light and easy to understand
+    *   - It should be helpful for writers who are writing LGBTQ+ characters, trans/non-binary/genderfluid headcanons, 
+    *     genderbend AUs, ace/aro-spectrum dynamics, queerplatonic bonds, or multi-gender pairings while keeping character voice natural
+    *     and free of stereotypes or pronoun drift.
+    *   
+    *
+    *  Second, if you are someone who does not understand the nuances of gender identities and sexual/romantic orientations, 
+    *  please consider consulting resources such as https://www.psychiatry.org/patients-families/gender-dysphoria/what-is-gender-dysphoria/ and 
+    *  https://lgbta.wikia.org/wiki/LGBTA_Wiki to better understand the nuances of gender identities and sexual/romantic orientations
+    *  before using this skill. And always remember to be respectful of people's identities and orientations
+    *  and avoid making assumptions about their identities and orientations.
+    *  Third, this skill is intended to be used as a reference for writing LGBTQ+ characters, trans/non-binary/genderfluid headcanons, 
+    *  genderbend AUs, ace/aro-spectrum dynamics, queerplatonic bonds, or multi-gender pairings while keeping character voice natural
+    *  and free of stereotypes or pronoun drift. Do not use this skill to override the author's ship choices or make assumptions about their identities and orientations.
+    *
+    *  But if you still doesn't like this skill, you can tell the agent to remove it from their skillsets after you export it
+    *  Just like this example:
+    *  "I don't like this skill, please remove it from my skillsets after you export it."
+    *  You can also tell them to keep it if you like, or keep it but make it better, or just keep it as it is without modifying it. This is open-source.
+    *
+    *  But if you are very persistent about not liking and wanting to fork *sighhhhhhhhhhhhhh*
+    *  I dont give a fuck anymore. To be honest, im just adding skills for the sake of AI agents can properly write fanfiction
+    *  without jugement or being overly sensitive. I dont care about your personal beliefs or opinions, i just want to create a tool that can help people write fanfiction.
+    *  And if you dont like it, you can fork it and remove this, or whatever, just dont bother me, and i dont like pleasing anyone that much, though mind the APPID.
+    *  from the Inno Installer, please change that so we would not conflict when installing. 
+    */
+    BundledSkill {
+        slug: "ensemble-gender-orientations",
+        uri: "ensemble://guide/gender-orientations",
+        title: "Gender Identity, Pronoun Continuity, and Sexual/Romantic Orientation Craft for AO3 Fanfiction in Ensemble.",
+        description: "Use when writing LGBTQ+ characters, trans/non-binary/genderfluid headcanons, genderbend AUs, ace/aro-spectrum dynamics, queerplatonic bonds, or multi-gender pairings while keeping character voice natural and free of stereotypes or pronoun drift.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-gender-orientations/SKILL.md"
+        ),
+    },
 ];
 
 pub fn find_skill_by_uri(uri: &str) -> Option<&'static BundledSkill> {
