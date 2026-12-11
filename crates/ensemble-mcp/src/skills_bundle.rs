@@ -119,7 +119,7 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
     *
     *  But if you still doesn't like this skill, you can tell the agent to remove it from their skillsets after you export it
     *  Just like this example:
-    *  "I don't like this skill, please remove it from my skillsets after you export it."
+    *  "I don't like this skill, please remove it from my skillset please."
     *  You can also tell them to keep it if you like, or keep it but make it better, or just keep it as it is without modifying it. This is open-source.
     *
     *  But if you are very persistent about not liking and wanting to fork *sighhhhhhhhhhhhhh*
