@@ -137,6 +137,15 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
             "../../../resources/agent-kit/skills/ensemble-gender-orientations/SKILL.md"
         ),
     },
+    BundledSkill {
+        slug: "ensemble-reader-evaluation",
+        uri: "ensemble://guide/reader-evaluation",
+        title: "Reader-Perspective Beta Evaluation, Comprehension Audit, and AO3 Rating/Warning Alignment Analysis in Ensemble.",
+        description: "Use when reviewing chapters or completed drafts for readability, clarity, pacing, tag/rating accuracy, and genre-appropriate execution—including crackfics, chatfics, parodies, and experimental works.",
+        markdown: include_str!(
+            "../../../resources/agent-kit/skills/ensemble-reader-evaluation/SKILL.md"
+        ),
+    }
 ];
 
 pub fn find_skill_by_uri(uri: &str) -> Option<&'static BundledSkill> {
